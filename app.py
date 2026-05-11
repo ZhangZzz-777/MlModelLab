@@ -250,7 +250,7 @@ class MLTrainingApp:
                       corner_radius=8, command=self._save_model).pack(side=tk.LEFT, padx=4, pady=12)
 
         self.status_label = ctk.CTkLabel(navbar, text="未加载数据",
-                                         font=ctk.CTkFont("Microsoft YaHei", size=10),
+                                         font=ctk.CTkFont("Microsoft YaHei", size=13, weight="bold"),
                                          text_color=COLORS['hint'])
         self.status_label.pack(side=tk.RIGHT, padx=20)
 
