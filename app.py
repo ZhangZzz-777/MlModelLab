@@ -340,6 +340,16 @@ class MLTrainingApp:
         self.algo_menu.set(self.current_algo)
         self.algo_menu.pack(side=tk.LEFT)
 
+        # 训练中参数锁定提示条（初始隐藏）
+        self.lock_notice = ctk.CTkLabel(
+            top_frame,
+            text="⏳ 模型训练中，所有参数已锁定不可修改",
+            font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
+            text_color="#FFFFFF",
+            fg_color=COLORS['warning'],
+            corner_radius=6,
+        )
+
         self.ts_toggle_var = tk.BooleanVar(value=False)
         self.ts_toggle = ctk.CTkSwitch(
             algo_row, text="时间序列预测模式",
@@ -420,9 +430,17 @@ class MLTrainingApp:
         bottom_frame = ctk.CTkFrame(panel, fg_color="#FFFFFF")
         bottom_frame.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 20))
 
-        ctk.CTkLabel(bottom_frame, text="性能看板",
+        title_row = ctk.CTkFrame(bottom_frame, fg_color="transparent")
+        title_row.pack(fill=tk.X, pady=(0, 10))
+
+        ctk.CTkLabel(title_row, text="性能看板",
                     font=ctk.CTkFont("Microsoft YaHei", size=16, weight="bold"),
-                    text_color=COLORS['title']).pack(anchor=tk.W, pady=(0, 10))
+                    text_color=COLORS['title']).pack(side=tk.LEFT)
+
+        self.algo_tag = ctk.CTkLabel(title_row, text="",
+                                      font=ctk.CTkFont("Microsoft YaHei", size=14, weight="bold"),
+                                      text_color=COLORS['hint'])
+        self.algo_tag.pack(side=tk.LEFT, padx=12)
 
         # 指标卡片行
         cards_frame = ctk.CTkFrame(bottom_frame, fg_color="transparent")
@@ -899,15 +917,60 @@ class MLTrainingApp:
             self._show_error("请选择输出目标！")
             return
 
-        # 训练中提示
-        self.train_btn.configure(text="训练中...", state="disabled", fg_color="#9CA3AF")
-        self.status_label.configure(text="正在训练模型，请稍候...", text_color=COLORS['primary'])
+        self._lock_ui(True)
 
-        # 显示取消按钮
+        self.status_label.configure(
+            text="⏳ 训练中，参数已锁定不可修改...",
+            text_color=COLORS['warning'],
+        )
         self.cancel_btn.pack(side=tk.RIGHT, padx=(0, 8))
         self.cancel_btn.configure(state="normal")
         self.progress.set(0.1)
         threading.Thread(target=self._train_thread, daemon=True).start()
+
+    def _lock_ui(self, lock):
+        """训练时锁定/解锁全部参数控件"""
+        state = "disabled" if lock else "normal"
+        fg = "#9CA3AF" if lock else COLORS['primary']
+
+        # 训练中提示横幅（显示在算法选择行下方）
+        if lock:
+            self.lock_notice.pack(fill=tk.X, pady=(0, 8))
+        else:
+            self.lock_notice.pack_forget()
+
+        self.algo_menu.configure(state=state)
+        self.ts_toggle.configure(state=state)
+        self.test_ratio.configure(state=state)
+        self.shuffle_cb.configure(state=state)
+        self.train_btn.configure(
+            text="训练中..." if lock else "开始训练",
+            state=state,
+            fg_color=fg,
+            hover_color="#005BB7" if not lock else "#9CA3AF",
+        )
+
+        # 锁定/解锁所有参数控件
+        for name, w in self.param_widgets.items():
+            try:
+                w.configure(state=state)
+            except Exception:
+                pass
+
+        # 锁定特征勾选框
+        for row in self.feature_rows.values():
+            try:
+                row.input_cb.configure(state=state)
+                row.output_cb.configure(state=state)
+            except Exception:
+                pass
+
+        # 锁定导航栏按钮
+        for btn in [self.inference_btn]:
+            try:
+                btn.configure(state=state if not lock else "disabled")
+            except Exception:
+                pass
 
     def _cancel_training(self):
         """取消训练"""
@@ -1063,6 +1126,13 @@ class MLTrainingApp:
     def _finish(self, y_true, y_pred):
         self.progress.set(1.0)
 
+        # 显示当前训练所用的算法
+        tag = self.model_handler.model_name
+        type_str = "分类" if self.model_handler.is_classification else "回归"
+        ts_str = " · 时间序列" if getattr(self.model_handler, 'time_series_config', None) else ""
+        self.algo_tag.configure(text=f"({tag} · {type_str}{ts_str})",
+                                text_color=COLORS['primary'])
+
         is_clf = self.model_handler.is_classification
         if is_clf:
             self.mae_card.set_title("Accuracy")
@@ -1112,15 +1182,9 @@ class MLTrainingApp:
         self._ts_last_window = None
         self.ts_cards_frame.pack_forget()
 
-        # 隐藏取消按钮，恢复训练按钮
+        self._lock_ui(False)
+
         self.cancel_btn.pack_forget()
-        self.train_btn.configure(
-            text="开始训练",
-            state="normal",
-            fg_color=COLORS['primary'],
-            hover_color="#005BB7"
-        )
-        # 恢复状态标签
         if self.data_handler.data is None:
             self.status_label.configure(text="未加载数据", text_color=COLORS['hint'])
         else:
