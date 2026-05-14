@@ -36,7 +36,7 @@ class DataHandler:
         ext = file_path.lower().split('.')[-1]
 
         if ext == 'csv':
-            self.data = pd.read_csv(file_path)
+            self.data = self._read_csv_with_encoding(file_path)
         elif ext in ['xlsx', 'xls']:
             self.data = pd.read_excel(file_path)
         else:
@@ -45,6 +45,18 @@ class DataHandler:
         self.file_path = file_path
         self._preprocess()
         return self.data
+
+    def _read_csv_with_encoding(self, file_path: str) -> pd.DataFrame:
+        """尝试多种编码读取CSV文件，解决中文Windows环境GBK编码问题"""
+        for encoding in ['utf-8', 'gbk', 'gb18030', 'gb2312', 'latin-1']:
+            try:
+                logger.info("尝试用 %s 编码读取CSV...", encoding)
+                df = pd.read_csv(file_path, encoding=encoding)
+                logger.info("成功用 %s 编码读取CSV", encoding)
+                return df
+            except (UnicodeDecodeError, UnicodeError):
+                continue
+        raise ValueError("无法识别文件编码，已尝试: utf-8, gbk, gb18030, gb2312, latin-1")
 
     def _preprocess(self):
         """数据预处理"""

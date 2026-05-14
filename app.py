@@ -204,6 +204,8 @@ class MLTrainingApp:
         # 时间序列状态
         self.is_time_series = False
         self._ts_last_window = None  # 训练后保存的最后 lag_window 行
+        self._has_external_vars = False  # 输入特征 ≠ 输出特征（外生变量标记）
+        self._training_in_progress = False  # 防止并发训练
 
         self._create_ui()
 
@@ -377,6 +379,7 @@ class MLTrainingApp:
         self.ts_lag_label = None
         self.ts_fh_slider = None
         self.ts_fh_label = None
+        self.ts_freq_dropdown = None
 
         self._render_params(self.current_algo)
 
@@ -544,9 +547,8 @@ class MLTrainingApp:
             self.neuron_container = ctk.CTkFrame(self.param_container, fg_color="transparent")
             self.neuron_container.pack(fill=tk.X, pady=4)
 
-            # 计算压力警告行
+            # 计算压力警告行（仅在确实警告时显示，避免空白占位）
             warning_row = ctk.CTkFrame(self.param_container, fg_color="transparent")
-            warning_row.pack(fill=tk.X, pady=2)
 
             self.neuron_warning = ctk.CTkLabel(warning_row, text="",
                                               font=ctk.CTkFont("Microsoft YaHei", size=11),
@@ -588,14 +590,17 @@ class MLTrainingApp:
                 try:
                     total = sum(int(e.get()) for e in self.neuron_entries if e.get().isdigit())
                     if total > 1000:
-                        self.neuron_warning.configure(text=f"⚠ 计算压力大 (共{total}神经元)")
+                        self.neuron_warning.configure(text=f"计算压力大 (共{total}神经元)")
                         self.neuron_warning.pack(side=tk.LEFT, padx=(88, 0))
+                        warning_row.pack(fill=tk.X, pady=(2, 0))  # 有警告时才显示
                     else:
                         self.neuron_warning.configure(text="")
                         self.neuron_warning.pack_forget()
+                        warning_row.pack_forget()  # 无警告时隐藏整行
                 except:
                     self.neuron_warning.configure(text="")
                     self.neuron_warning.pack_forget()
+                    warning_row.pack_forget()
 
             # 层数变化回调
             def on_layer_change(val):
@@ -745,6 +750,28 @@ class MLTrainingApp:
                 command=lambda v: self.ts_fh_label.configure(text=str(int(v)))
             )
 
+            # 频率重采样
+            freq_row = ctk.CTkFrame(self.param_container, fg_color="transparent")
+            freq_row.pack(fill=tk.X, pady=(3, 6))
+
+            ctk.CTkLabel(freq_row, text="日期频率", width=80, anchor="w",
+                        font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
+                        text_color=COLORS['title']).pack(side=tk.LEFT)
+
+            freq_options = ['自动推断', '秒 (S)', '分钟 (T)', '小时 (H)', '日 (D)', '工作日 (B)', '月 (M)']
+            self.ts_freq_dropdown = ctk.CTkOptionMenu(
+                freq_row, values=freq_options,
+                width=130, height=28, corner_radius=6,
+                fg_color="#E5E7EB", button_color="#D1D5DB",
+                text_color=COLORS['text'],
+            )
+            self.ts_freq_dropdown.set('自动推断')
+            self.ts_freq_dropdown.pack(side=tk.LEFT, padx=8)
+
+            ctk.CTkLabel(freq_row, text="填补缺失日期，防滞后错位",
+                        font=ctk.CTkFont("Microsoft YaHei", size=10),
+                        text_color=COLORS['hint']).pack(side=tk.LEFT, padx=4)
+
     def _on_algo_change(self, algo):
         self.current_algo = algo
         self._render_params(algo)
@@ -781,8 +808,8 @@ class MLTrainingApp:
             self.status_label.configure(text=f"{os.path.basename(file_path)} | {shape[0]}行 {shape[1]}列")
             self._update_features()
 
-            # 更新时间序列日期列下拉框
-            if self.data_handler.data is not None:
+            # 更新时间序列日期列下拉框（仅在TS模式开启时控件存在）
+            if self.ts_date_dropdown is not None and self.data_handler.data is not None:
                 date_cols = self.data_handler.get_potential_date_columns()
                 if date_cols:
                     self.ts_date_dropdown.configure(values=date_cols)
@@ -907,6 +934,8 @@ class MLTrainingApp:
         self.output_status.configure(text=f"已选择: {len(self.input_features)}个输入, {len(self.output_features)}个输出")
 
     def _start_training(self):
+        if self._training_in_progress:
+            return
         if self.data_handler.data is None:
             self._show_error("请先上传数据！")
             return
@@ -917,6 +946,7 @@ class MLTrainingApp:
             self._show_error("请选择输出目标！")
             return
 
+        self._training_in_progress = True
         self._lock_ui(True)
 
         self.status_label.configure(
@@ -973,9 +1003,13 @@ class MLTrainingApp:
                 pass
 
     def _cancel_training(self):
-        """取消训练"""
+        """取消训练（不立即解锁UI，等待训练线程退出后由 _reset 恢复）"""
         self.model_handler.cancel_training()
-        self._reset()
+        self.cancel_btn.configure(state="disabled")
+        self.status_label.configure(
+            text="⏳ 正在取消训练...",
+            text_color=COLORS['warning'],
+        )
 
     def _train_thread(self):
         try:
@@ -1043,6 +1077,27 @@ class MLTrainingApp:
                 lag_window = int(self.ts_lag_slider.get())
                 forecast_horizon = int(self.ts_fh_slider.get())
 
+                # 协变量检查：输入≠输出时，多步递归预测会因 vstack 维度
+                # 不匹配而崩溃（预测值回填窗口时列数不一致）
+                self._has_external_vars = (
+                    self.input_features != self.output_features
+                )
+                if self._has_external_vars and forecast_horizon > 1:
+                    self.root.after(0, lambda: self._show_info(
+                        "检测到外部特征（输入与输出特征不一致）。\n"
+                        "包含外部变量时无法进行多步自回归递归，"
+                        "预测步长已强制降级为 1。"
+                    ))
+                    forecast_horizon = 1
+                    self.root.after(0, lambda: self.ts_fh_slider.set(1))
+
+                # 读取频率参数
+                freq = ""
+                if self.ts_freq_dropdown is not None:
+                    freq = self.ts_freq_dropdown.get()
+                    if freq == '自动推断':
+                        freq = 'auto'
+
                 ts_cfg = TimeSeriesConfig(
                     enabled=True,
                     date_column=date_col,
@@ -1050,16 +1105,19 @@ class MLTrainingApp:
                     forecast_horizon=forecast_horizon,
                     n_input_features_original=len(self.input_features),
                     n_output_features_original=len(self.output_features),
+                    freq=freq if freq != 'auto' else '',
                 )
 
-                X_ts, y_ts, ts_feature_names, ts_label_names = generate_lag_features(
-                    self.data_handler.data,
-                    self.input_features,
-                    self.output_features,
-                    lag_window,
-                    forecast_horizon,
-                    date_col,
-                )
+                X_ts, y_ts, ts_feature_names, ts_label_names, _last_win = \
+                    generate_lag_features(
+                        self.data_handler.data,
+                        self.input_features,
+                        self.output_features,
+                        lag_window,
+                        forecast_horizon,
+                        date_col,
+                        freq,
+                    )
 
                 n = len(X_ts)
                 split_idx = int(n * (1 - float(self.test_ratio.get())))
@@ -1079,10 +1137,8 @@ class MLTrainingApp:
                     y_test, y_pred, include_time_series_metrics=True
                 )
 
-                # 保存最后 lag_window 行用于推理
-                self._ts_last_window = self.data_handler.data[
-                    self.input_features
-                ].values[-lag_window:].astype(float)
+                # 保存重采样后的最后 lag_window 行用于推理
+                self._ts_last_window = _last_win
 
             else:
                 # ─── 标准（非时间序列）路径 ───
@@ -1114,6 +1170,7 @@ class MLTrainingApp:
         except TrainingCancelled:
             self.root.after(0, lambda: self.progress.set(0))
             self.root.after(0, self._reset)
+            self.root.after(0, self._clear_training_flag)
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -1122,6 +1179,7 @@ class MLTrainingApp:
                 error_msg = f"依赖缺失: {error_msg}\n请安装相关库"
             self.root.after(0, lambda: self._show_error(f"训练失败: {error_msg}"))
             self.root.after(0, self._reset)
+            self.root.after(0, self._clear_training_flag)
 
     def _finish(self, y_true, y_pred):
         self.progress.set(1.0)
@@ -1177,6 +1235,7 @@ class MLTrainingApp:
         if hasattr(self, '_convergence_warning') and self._convergence_warning:
             result_msg += f"\n\n⚠️ 收敛警告:\n{self._convergence_warning}\n建议增加迭代次数或检查特征缩放"
         self._show_info(result_msg)
+        self._training_in_progress = False
 
     def _reset(self):
         self._ts_last_window = None
@@ -1193,6 +1252,10 @@ class MLTrainingApp:
                 text=f"{os.path.basename(self.file_path) if self.file_path else '数据'} | {shape[0]}行 {shape[1]}列",
                 text_color=COLORS['hint']
             )
+
+    def _clear_training_flag(self):
+        """清除训练进行标志（在 _reset 之后由 after 回调）"""
+        self._training_in_progress = False
 
     def _save_model(self):
         if not self.model_handler.is_trained:
@@ -1244,17 +1307,19 @@ class MLTrainingApp:
             self._show_error("未找到输入特征名。请确保模型保存时包含了特征信息，或先加载数据并选择特征。")
             return
 
-        self._do_inference(input_feats, output_feats)
-
-    def _do_inference(self, input_feats, output_feats):
-        """创建并显示模型推理对话框"""
-        mh = self.model_handler
-
         # 时间序列推理分支
         ts_cfg = getattr(mh, 'time_series_config', None)
         if ts_cfg and ts_cfg.get('enabled'):
             self._do_ts_inference(mh, ts_cfg)
             return
+
+        self._do_inference(input_feats, output_feats)
+
+    def _do_inference(self, input_feats, output_feats):
+        """模型推理对话框 — 卡片式输入参数区 + 滚动式逐行预测结果
+        窗口尺寸与右侧算法选择面板一致（约 600px 宽）
+        """
+        mh = self.model_handler
 
         type_str = "分类" if mh.is_classification else "回归"
 
@@ -1263,30 +1328,31 @@ class MLTrainingApp:
         popup.resizable(False, False)
         popup.transient(self.root)
         popup.grab_set()
-        self._center_popup(popup, 440, 520)
+
+        n_feats = len(input_feats)
+        win_w = 600
+        # 输入卡滚动区：最多 4 行（8 个特征），超出滚动
+        input_scroll_h = min(220, ((n_feats + 1) // 2) * 52 + 6)
+        # 结果卡滚动区高度：增大以便查看多个输出
+        result_scroll_h = 180
+        win_h = 70 + (92 + input_scroll_h + 10) + (52 + result_scroll_h + 16) + 30
+        self._center_popup(popup, win_w, max(win_h, 420))
 
         # ── Title ──
         title_frame = ctk.CTkFrame(popup, fg_color="transparent")
-        title_frame.pack(fill=tk.X, padx=20, pady=(16, 4))
+        title_frame.pack(fill=tk.X, padx=24, pady=(18, 10))
 
         ctk.CTkLabel(title_frame,
-                     text=f"模型推理 - {mh.model_name} ({type_str})",
+                     text=f"▌模型推理 - {mh.model_name} ({type_str})",
                      font=ctk.CTkFont("Microsoft YaHei", size=16, weight="bold"),
                      text_color=COLORS['title']).pack(anchor=tk.W)
 
-        info_text = f"输入 {len(input_feats)} 个特征"
+        info_text = f"输入 {n_feats} 个特征"
         if output_feats:
-            info_text += f" | 输出 {len(output_feats)} 个目标"
+            info_text += f"  |  输出 {len(output_feats)} 个目标"
         ctk.CTkLabel(title_frame, text=info_text,
                      font=ctk.CTkFont("Microsoft YaHei", size=11),
-                     text_color=COLORS['hint']).pack(anchor=tk.W, pady=(2, 0))
-
-        # ── Scrollable input area ──
-        entry_count = len(input_feats)
-        scroll_height = min(300, entry_count * 48 + 10)
-        input_frame = ctk.CTkScrollableFrame(popup, fg_color=COLORS['card_bg'],
-                                              corner_radius=8, height=scroll_height)
-        input_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=(4, 8))
+                     text_color=COLORS['hint']).pack(anchor=tk.W, pady=(3, 0))
 
         # 计算训练数据均值作为默认填充值
         means = {}
@@ -1298,36 +1364,60 @@ class MLTrainingApp:
                     except Exception:
                         means[feat] = None
 
+        # ═══════════════════════════════════════════════
+        # 输入参数卡片
+        # ═══════════════════════════════════════════════
+        input_card = ctk.CTkFrame(popup, fg_color=COLORS['card_bg'], corner_radius=8)
+        input_card.pack(fill=tk.X, padx=24, pady=(0, 10))
+
+        ctk.CTkLabel(input_card, text="输入参数",
+                     font=ctk.CTkFont("Microsoft YaHei", size=14, weight="bold"),
+                     text_color=COLORS['title']).pack(anchor=tk.W, padx=14, pady=(12, 8))
+
+        # 滚动式双列输入网格
+        input_scroll = ctk.CTkScrollableFrame(
+            input_card, fg_color="transparent", height=input_scroll_h)
+        input_scroll.pack(fill=tk.X, padx=14, pady=(0, 0))
+
         entries = {}
         entry_order = []
-        for feat_name in input_feats:
-            row = ctk.CTkFrame(input_frame, fg_color="transparent")
-            row.pack(fill=tk.X, pady=3, padx=4)
+        col_width = 230
 
-            display_name = feat_name if len(feat_name) <= 22 else feat_name[:20] + ".."
-            lbl = ctk.CTkLabel(row, text=display_name,
-                         font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
-                         text_color=COLORS['text'],
-                         anchor="w", width=130)
-            lbl.pack(side=tk.LEFT, padx=(8, 4))
+        for i in range(0, n_feats, 2):
+            row_frame = ctk.CTkFrame(input_scroll, fg_color="transparent")
+            row_frame.pack(fill=tk.X, pady=3)
 
-            # 完整特征名放在 placeholder 中作为 tooltip 替代
-            placeholder = f"输入 {feat_name} 的值..."
-            entry = ctk.CTkEntry(row, height=32, corner_radius=6,
-                                 fg_color="#FFFFFF", border_color="#D1D5DB",
-                                 text_color=COLORS['text'],
-                                 font=ctk.CTkFont("Microsoft YaHei", size=12),
-                                 placeholder_text=placeholder)
-            entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+            for j in range(2):
+                idx = i + j
+                if idx >= n_feats:
+                    spacer = ctk.CTkFrame(row_frame, fg_color="transparent")
+                    spacer.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+                    break
 
-            # 自动填充训练数据均值
-            if feat_name in means and means[feat_name] is not None:
-                entry.insert(0, f"{means[feat_name]:.4f}")
+                feat_name = input_feats[idx]
+                cell = ctk.CTkFrame(row_frame, fg_color="transparent")
+                cell.pack(side=tk.LEFT, padx=6)
 
-            entries[feat_name] = entry
-            entry_order.append(entry)
+                display = feat_name[:20] + ".." if len(feat_name) > 20 else feat_name
+                ctk.CTkLabel(cell, text=display,
+                             font=ctk.CTkFont("Microsoft YaHei", size=11, weight="bold"),
+                             text_color=COLORS['text'],
+                             anchor="w").pack(anchor=tk.W, pady=(0, 3))
 
-        # Tab 键在 Entry 之间切换焦点；最后一个 Entry 按 Enter 触发预测
+                entry = ctk.CTkEntry(cell, width=col_width, height=32, corner_radius=6,
+                                     fg_color="#FFFFFF", border_color="#D1D5DB",
+                                     text_color=COLORS['text'],
+                                     font=ctk.CTkFont("Microsoft YaHei", size=12),
+                                     placeholder_text="输入值...")
+                entry.pack()
+
+                if feat_name in means and means[feat_name] is not None:
+                    entry.insert(0, f"{means[feat_name]:.4f}")
+
+                entries[feat_name] = entry
+                entry_order.append(entry)
+
+        # Tab / Enter 键导航
         def _make_tab_handler(cur_idx):
             def handler(event):
                 next_idx = (cur_idx + 1) % len(entry_order)
@@ -1340,118 +1430,159 @@ class MLTrainingApp:
             if i == len(entry_order) - 1:
                 ent.bind('<Return>', lambda e: on_predict())
 
-        # ── Predict button ──
-        btn_frame = ctk.CTkFrame(popup, fg_color="transparent")
-        btn_frame.pack(fill=tk.X, padx=20, pady=(4, 8))
+        # ── 按钮行：状态（左） + 预测按钮（右） ──
+        btn_row = ctk.CTkFrame(input_card, fg_color="transparent")
+        btn_row.pack(fill=tk.X, padx=14, pady=(6, 12))
 
-        predict_btn = ctk.CTkButton(btn_frame, text="预测", width=100, height=36,
-                                     fg_color=COLORS['primary'], hover_color="#005BB7",
-                                     font=ctk.CTkFont("Microsoft YaHei", size=13, weight="bold"),
-                                     corner_radius=8)
-        predict_btn.pack(side=tk.LEFT, padx=(0, 8))
+        status_label = ctk.CTkLabel(btn_row, text="",
+                                    font=ctk.CTkFont("Microsoft YaHei", size=11, weight="bold"),
+                                    text_color=COLORS['hint'])
+        status_label.pack(side=tk.LEFT, pady=4)
 
-        # ── Results area (initially hidden, card style) ──
-        results_frame = ctk.CTkFrame(popup, fg_color=COLORS['card_bg'], corner_radius=8)
+        predict_btn = ctk.CTkButton(
+            btn_row, text="开始预测", width=120, height=34,
+            fg_color=COLORS['primary'], hover_color="#005BB7",
+            font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
+            corner_radius=8)
+        predict_btn.pack(side=tk.RIGHT)
 
-        result_title = ctk.CTkLabel(results_frame, text="",
-                                     font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
-                                     text_color=COLORS['hint'])
-        result_title.pack(anchor=tk.W, padx=14, pady=(12, 2))
+        # ═══════════════════════════════════════════════
+        # 预测结果卡片（滚动式，高度增大）
+        # ═══════════════════════════════════════════════
+        result_card = ctk.CTkFrame(popup, fg_color=COLORS['card_bg'], corner_radius=8)
+        result_card.pack(fill=tk.X, padx=24, pady=(0, 16))
 
-        result_value = ctk.CTkLabel(results_frame, text="",
-                                    font=ctk.CTkFont("Microsoft YaHei", size=26, weight="bold"),
-                                    text_color=COLORS['primary'])
-        result_value.pack(anchor=tk.W, padx=14, pady=(0, 4))
+        ctk.CTkLabel(result_card, text="预测结果",
+                     font=ctk.CTkFont("Microsoft YaHei", size=14, weight="bold"),
+                     text_color=COLORS['title']).pack(anchor=tk.W, padx=14, pady=(12, 8))
 
-        result_detail = ctk.CTkLabel(results_frame, text="",
-                                     font=ctk.CTkFont("Microsoft YaHei", size=12),
-                                     text_color=COLORS['hint'], justify=tk.LEFT)
-        result_detail.pack(anchor=tk.W, padx=14, pady=(0, 12))
+        # 结果滚动容器
+        result_scroll = ctk.CTkScrollableFrame(
+            result_card, fg_color="transparent", height=result_scroll_h)
+        result_scroll.pack(fill=tk.X, padx=14, pady=(0, 12))
+
+        # 结果占位提示
+        result_placeholder = ctk.CTkLabel(
+            result_scroll, text="点击「开始预测」查看结果",
+            font=ctk.CTkFont("Microsoft YaHei", size=12),
+            text_color=COLORS['hint'])
+        result_placeholder.pack(pady=20)
+
+        # 结果行列表（预测后动态填充）
+        result_rows = []
+
+        # 置信度标签引用
+        proba_label_ref = [None]
+
+        def _clear_result_rows():
+            for row in result_rows:
+                row.destroy()
+            result_rows.clear()
+            result_placeholder.pack_forget()
+
+        def _build_result_rows(n_outputs, out_names, is_clf):
+            """根据实际输出数量动态创建结果行"""
+            _clear_result_rows()
+            for i in range(n_outputs):
+                row_frame = ctk.CTkFrame(result_scroll, fg_color="#FFFFFF",
+                                         corner_radius=6)
+                row_frame.pack(fill=tk.X, pady=2)
+
+                name = out_names[i] if i < len(out_names) else f"输出{i + 1}"
+                display = name[:28] + ".." if len(name) > 28 else name
+                name_label = ctk.CTkLabel(row_frame, text=display,
+                                          font=ctk.CTkFont("Microsoft YaHei", size=12,
+                                                           weight="bold"),
+                                          text_color=COLORS['text'])
+                name_label.pack(side=tk.LEFT, padx=(14, 0), pady=10)
+
+                value_label = ctk.CTkLabel(row_frame, text="--",
+                                           font=ctk.CTkFont("Microsoft YaHei", size=14,
+                                                            weight="bold"),
+                                           text_color=COLORS['hint'])
+                value_label.pack(side=tk.RIGHT, padx=(0, 14), pady=10)
+
+                result_rows.append((row_frame, name_label, value_label))
+
+            if is_clf:
+                proba_row = ctk.CTkFrame(result_scroll, fg_color="#FFFFFF",
+                                         corner_radius=6)
+                proba_row.pack(fill=tk.X, pady=2)
+                proba_lbl = ctk.CTkLabel(proba_row, text="",
+                                         font=ctk.CTkFont("Microsoft YaHei", size=11),
+                                         text_color=COLORS['text'])
+                proba_lbl.pack(pady=8)
+                proba_label_ref[0] = proba_lbl
+            else:
+                proba_label_ref[0] = None
 
         def on_predict():
-            values = []
-            for feat_name in input_feats:
-                raw = entries[feat_name].get().strip()
-                if not raw:
-                    results_frame.pack(fill=tk.X, padx=20, pady=(8, 16))
-                    result_title.configure(text="输入缺失", text_color="#EF4444")
-                    result_value.configure(text="")
-                    result_detail.configure(text=f"请输入特征 '{feat_name}' 的值")
-                    return
-                try:
-                    values.append(float(raw))
-                except ValueError:
-                    results_frame.pack(fill=tk.X, padx=20, pady=(8, 16))
-                    result_title.configure(text="格式错误", text_color="#EF4444")
-                    result_value.configure(text="")
-                    result_detail.configure(
-                        text=f"特征 '{feat_name}' 的值 '{raw}' 不是有效数字")
-                    return
-
             try:
+                values = []
+                for feat_name in input_feats:
+                    try:
+                        raw = entries[feat_name].get().strip()
+                    except Exception:
+                        status_label.configure(
+                            text=f"无法读取 '{feat_name}'", text_color="#EF4444")
+                        return
+                    if not raw:
+                        status_label.configure(
+                            text=f"请填写 '{feat_name}'", text_color="#EF4444")
+                        return
+                    try:
+                        values.append(float(raw))
+                    except ValueError:
+                        status_label.configure(
+                            text=f"'{feat_name}' 不是有效数字", text_color="#EF4444")
+                        return
+
                 X_input = np.array([values])
                 preds = mh.predict(X_input)
 
-                results_frame.pack(fill=tk.X, padx=20, pady=(8, 16))
-                result_title.configure(text="预测结果", text_color=COLORS['success'])
+                # 根据实际预测结果确定输出个数
+                if preds.ndim == 1:
+                    n_actual = 1
+                else:
+                    n_actual = preds.shape[1]
+
+                # 重建结果行（匹配实际输出个数）
+                _build_result_rows(n_actual, output_feats,
+                                   is_clf=mh.is_classification)
+
+                status_label.configure(
+                    text="预测完成",
+                    text_color=COLORS['success'])
 
                 if mh.is_classification:
-                    if len(preds.shape) == 1 or preds.shape[1] == 1:
-                        cls = int(preds[0]) if preds.ndim == 1 else int(preds[0][0])
-                        label = output_feats[0] if output_feats else "预测类别"
-                        result_value.configure(
-                            text=f"{label}: {cls}",
-                            text_color=COLORS['primary'])
-                    else:
-                        parts = []
-                        for i, out_name in enumerate(output_feats):
-                            if i < preds.shape[1]:
-                                parts.append(f"{out_name}: {int(preds[0][i])}")
-                        result_value.configure(
-                            text=", ".join(parts),
-                            text_color=COLORS['primary'])
-
                     proba = mh.predict_proba(X_input)
-                    if proba is not None and proba.shape[0] == 1:
-                        result_detail.configure(
+                    for i, (_, name_lbl, value_lbl) in enumerate(result_rows):
+                        cls_val = int(preds[0]) if preds.ndim == 1 else int(preds[0][i])
+                        value_lbl.configure(
+                            text=f"{cls_val}",
+                            text_color=COLORS['primary'])
+                    proba_lbl = proba_label_ref[0]
+                    if proba_lbl is not None and proba is not None and proba.shape[0] == 1:
+                        proba_lbl.configure(
                             text=f"置信度: {float(np.max(proba)):.4f}")
-                    else:
-                        result_detail.configure(text="")
                 else:
-                    if len(preds.shape) == 1 or preds.shape[1] == 1:
-                        val = float(preds[0]) if preds.ndim == 1 else float(preds[0][0])
-                        label = output_feats[0] if output_feats else "预测值"
-                        result_value.configure(
+                    for i, (_, name_lbl, value_lbl) in enumerate(result_rows):
+                        val = (float(preds[0]) if preds.ndim == 1
+                               else float(preds[0][i]))
+                        value_lbl.configure(
                             text=f"{val:.6f}",
                             text_color=COLORS['primary'])
-                        result_detail.configure(text=f"({label})")
-                    else:
-                        parts = []
-                        for i, out_name in enumerate(output_feats):
-                            if i < preds.shape[1]:
-                                parts.append(f"{out_name}: {float(preds[0][i]):.6f}")
-                        result_value.configure(
-                            text="\n".join(parts),
-                            text_color=COLORS['primary'])
-                        result_detail.configure(text="多输出回归")
-
             except Exception as e:
-                results_frame.pack(fill=tk.X, padx=20, pady=(8, 16))
-                result_title.configure(text="预测失败", text_color="#EF4444")
-                result_value.configure(text="")
-                result_detail.configure(text=str(e))
+                status_label.configure(
+                    text=f"预测失败: {str(e)[:60]}",
+                    text_color="#EF4444")
+            finally:
+                result_card.update_idletasks()
 
         predict_btn.configure(command=on_predict)
 
-        ctk.CTkButton(popup, text="关闭", width=80, height=32,
-                      fg_color="#F3F4F6", hover_color="#E5E7EB",
-                      text_color=COLORS['text'],
-                      font=ctk.CTkFont("Microsoft YaHei", size=12),
-                      corner_radius=8,
-                      command=popup.destroy).pack(pady=(8, 14))
-
     def _do_ts_inference(self, mh, ts_cfg):
-        """时间序列推理对话框：输入最近 lag_window 步，递归预测未来"""
+        """时间序列推理对话框 — Matrix 表格布局 + 固定底部水平结果卡片"""
         from time_series import recursive_predict
 
         lag_window = ts_cfg['lag_window']
@@ -1459,146 +1590,237 @@ class MLTrainingApp:
         n_in = ts_cfg['n_input_features_original']
         n_out = ts_cfg['n_output_features_original']
 
-        orig_input_feats = self.input_features[:n_in] if self.input_features \
-            else [f"特征{i+1}" for i in range(n_in)]
-        output_feats = self.output_features[:n_out] if self.output_features \
-            else [f"目标{i+1}" for i in range(n_out)]
+        orig_input_feats = (self.input_features[:n_in] if self.input_features
+                            else [f"特征{i+1}" for i in range(n_in)])
+        output_feats = (self.output_features[:n_out] if self.output_features
+                         else [f"目标{i+1}" for i in range(n_out)])
+
+        has_external = n_in != n_out
 
         # 尝试从保存的窗口自动填充
         auto_window = getattr(self, '_ts_last_window', None)
-        has_auto = auto_window is not None and auto_window.shape == (lag_window, n_in)
+        has_auto = (auto_window is not None and
+                    auto_window.shape[0] >= lag_window and
+                    auto_window.shape[1] == n_in)
 
-        popup = ctk.CTkToplevel(self.root)
-        popup.title(f"时间序列预测 - {mh.model_name}")
+        # ── Window sizing ──
+        col_w = 130  # per feature column
+        label_w = 80  # time-label column
+        table_w = label_w + n_in * col_w + 40
+        win_w = max(520, min(700, table_w + 50))
+        self._center_popup(popup := ctk.CTkToplevel(self.root), win_w, 520)
+        popup.title(f"时序预测 - {mh.model_name}")
         popup.resizable(False, False)
         popup.transient(self.root)
         popup.grab_set()
 
-        total_rows = lag_window * n_in
-        scroll_height = min(300, total_rows * 38 + 10)
-        win_w = 520 if n_in <= 2 else 580
-        self._center_popup(popup, win_w, 220 + scroll_height)
+        # ── Title ──
+        title_frame = ctk.CTkFrame(popup, fg_color="transparent")
+        title_frame.pack(fill=tk.X, padx=24, pady=(18, 6))
 
-        ctk.CTkLabel(popup, text=f"时间序列预测 - {mh.model_name}",
+        mode_tag = "自回归" if not has_external else "外生变量"
+        ctk.CTkLabel(title_frame,
+                     text=f"▌时序预测 - {mh.model_name} ({mode_tag})",
                      font=ctk.CTkFont("Microsoft YaHei", size=16, weight="bold"),
-                     text_color=COLORS['title']).pack(anchor=tk.W, padx=20, pady=(16, 4))
+                     text_color=COLORS['title']).pack(anchor=tk.W)
 
-        ctk.CTkLabel(popup,
-                     text=f"输入最近 {lag_window} 步特征（每步 {n_in} 个），预测未来 {fh} 步",
+        subtitle = (f"输入历史 {lag_window} 步，预测未来 {fh} 步"
+                    if not has_external else
+                    f"输入历史 {lag_window} 步，单步预测")
+        ctk.CTkLabel(title_frame, text=subtitle,
                      font=ctk.CTkFont("Microsoft YaHei", size=11),
-                     text_color=COLORS['hint']).pack(anchor=tk.W, padx=20)
+                     text_color=COLORS['hint']).pack(anchor=tk.W, pady=(3, 0))
 
-        input_frame = ctk.CTkScrollableFrame(popup, fg_color=COLORS['card_bg'],
-                                             corner_radius=8, height=scroll_height)
-        input_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=8)
+        # ── Matrix table (scrollable) ──
+        scroll_h = min(260, lag_window * 40 + 36)
+        table_scroll = ctk.CTkScrollableFrame(
+            popup, fg_color="#F8F9FA", corner_radius=10, height=scroll_h)
+        table_scroll.pack(fill=tk.BOTH, expand=True, padx=24, pady=(8, 0))
 
+        # Header row
+        header = ctk.CTkFrame(table_scroll, fg_color="transparent")
+        header.pack(fill=tk.X, pady=(4, 6), padx=8)
+
+        ctk.CTkLabel(header, text="时间步", width=label_w, anchor="w",
+                     font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
+                     text_color=COLORS['title']).pack(side=tk.LEFT, padx=(4, 0))
+
+        for fi, feat_name in enumerate(orig_input_feats):
+            display = feat_name[:14] + ".." if len(feat_name) > 14 else feat_name
+            ctk.CTkLabel(header, text=display, width=col_w, anchor="w",
+                         font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
+                         text_color=COLORS['title']).pack(side=tk.LEFT, padx=(8, 0))
+
+        # Data rows
         entries = {}
         for t in range(lag_window):
-            step_label_text = f"t-{t+1}" if t > 0 else "t (最新)"
+            row_frame = ctk.CTkFrame(table_scroll, fg_color="transparent")
+            row_frame.pack(fill=tk.X, pady=3, padx=8)
 
-            section_label = ctk.CTkLabel(
-                input_frame,
-                text=f"第 {step_label_text} 步",
-                font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
-                text_color=COLORS['primary'],
-            )
-            section_label.pack(anchor=tk.W, padx=8, pady=(8 if t == 0 else 4, 2))
+            time_label = "t (最新)" if t == 0 else f"t - {t}"
+            time_color = COLORS['primary'] if t == 0 else COLORS['text']
+            ctk.CTkLabel(row_frame, text=time_label, width=label_w, anchor="w",
+                         font=ctk.CTkFont("Microsoft YaHei", size=12,
+                                          weight="bold" if t == 0 else "normal"),
+                         text_color=time_color).pack(side=tk.LEFT, padx=(4, 0))
 
-            for fi, feat_name in enumerate(orig_input_feats):
-                row = ctk.CTkFrame(input_frame, fg_color="transparent")
-                row.pack(fill=tk.X, pady=1, padx=4)
-
-                display = feat_name[:24] + ".." if len(feat_name) > 24 else feat_name
-                ctk.CTkLabel(row, text=display,
-                             font=ctk.CTkFont("Microsoft YaHei", size=11),
-                             text_color=COLORS['text'],
-                             anchor="w", width=110).pack(side=tk.LEFT, padx=(4, 4))
-
-                entry = ctk.CTkEntry(row, height=28, corner_radius=5,
+            for fi in range(n_in):
+                entry = ctk.CTkEntry(row_frame, width=col_w - 12, height=30,
+                                     corner_radius=5,
                                      fg_color="#FFFFFF", border_color="#D1D5DB",
                                      text_color=COLORS['text'],
                                      font=ctk.CTkFont("Microsoft YaHei", size=11))
-                entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+                entry.pack(side=tk.LEFT, padx=(8, 0))
 
-                if has_auto:
-                    entry.insert(0, f"{auto_window[-(t+1), fi]:.4f}")
+                if has_auto and t < auto_window.shape[0]:
+                    entry.insert(0, f"{auto_window[-(t + 1), fi]:.4f}")
+
                 entries[(t, fi)] = entry
 
-        # 预测按钮
-        btn_frame = ctk.CTkFrame(popup, fg_color="transparent")
-        btn_frame.pack(fill=tk.X, padx=20, pady=8)
+        # ── Fixed bottom panel ──
+        bottom = ctk.CTkFrame(popup, fg_color="#FFFFFF", corner_radius=12,
+                              border_width=1, border_color="#E5E7EB")
+        bottom.pack(side=tk.BOTTOM, fill=tk.X, padx=24, pady=20)
 
-        result_frame = ctk.CTkFrame(popup, fg_color=COLORS['card_bg'], corner_radius=8)
-        result_status = ctk.CTkLabel(result_frame, text="",
-                                     font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
-                                     text_color=COLORS['hint'])
-        result_status.pack(anchor=tk.W, padx=12, pady=(10, 2))
-        result_text = ctk.CTkLabel(result_frame, text="",
-                                   font=ctk.CTkFont("Microsoft YaHei", size=13),
-                                   text_color=COLORS['text'], justify=tk.LEFT)
-        result_text.pack(anchor=tk.W, padx=12, pady=(2, 10))
-
-        def on_forecast():
-            window = np.zeros((lag_window, n_in))
-            for t in range(lag_window):
-                for fi in range(n_in):
-                    raw = entries[(t, fi)].get().strip()
-                    if not raw:
-                        result_frame.pack(fill=tk.X, padx=20, pady=(8, 16))
-                        result_status.configure(text="错误", text_color="#EF4444")
-                        step_label = f"t-{t+1}" if t > 0 else "t (最新)"
-                        result_text.configure(
-                            text=f"请输入 {step_label} 的 '{orig_input_feats[fi]}' 值"
-                        )
-                        return
-                    try:
-                        window[t, fi] = float(raw)
-                    except ValueError:
-                        result_frame.pack(fill=tk.X, padx=20, pady=(8, 16))
-                        result_status.configure(text="格式错误", text_color="#EF4444")
-                        step_label = f"t-{t+1}" if t > 0 else "t (最新)"
-                        result_text.configure(
-                            text=f"{step_label}, '{orig_input_feats[fi]}': '{raw}' 不是有效数字"
-                        )
-                        return
-
-            try:
-                predictions = recursive_predict(mh, window, fh, n_in)
-
-                lines = []
-                for step in range(fh):
-                    step_label = f"t+{step + 1}"
-                    if n_out == 1:
-                        lines.append(f"{step_label}: {predictions[step][0]:.6f}")
-                    else:
-                        for oi, out_name in enumerate(output_feats):
-                            lines.append(
-                                f"{step_label} {out_name}: {predictions[step][oi]:.6f}"
-                            )
-
-                result_status.configure(text="预测完成", text_color=COLORS['success'])
-                result_text.configure(text="\n".join(lines))
-
-            except Exception as e:
-                result_status.configure(text="预测失败", text_color="#EF4444")
-                result_text.configure(text=str(e))
-
-            result_frame.pack(fill=tk.X, padx=20, pady=(8, 16))
+        # Predict button
+        btn_text = ("单步预测 (含外部变量)" if has_external
+                    else f"预测未来 {fh} 步")
+        btn_color = "#E67E22" if has_external else COLORS['primary']
+        btn_hover = "#D35400" if has_external else "#005BB7"
 
         predict_btn = ctk.CTkButton(
-            btn_frame, text=f"预测未来 {fh} 步", width=130, height=36,
-            fg_color=COLORS['primary'], hover_color="#005BB7",
+            bottom, text=btn_text, width=180, height=36,
+            fg_color=btn_color, hover_color=btn_hover,
             font=ctk.CTkFont("Microsoft YaHei", size=13, weight="bold"),
-            corner_radius=8, command=on_forecast,
-        )
-        predict_btn.pack(side=tk.LEFT, padx=(0, 8))
+            corner_radius=10)
+        predict_btn.pack(pady=(16, 8))
 
-        ctk.CTkButton(popup, text="关闭", width=80, height=32,
-                      fg_color="#F3F4F6", hover_color="#E5E7EB",
-                      text_color=COLORS['text'],
-                      font=ctk.CTkFont("Microsoft YaHei", size=12),
-                      corner_radius=8,
-                      command=popup.destroy).pack(pady=(8, 14))
+        # Result cards container (always visible)
+        result_container = ctk.CTkFrame(bottom, fg_color="transparent")
+
+        result_status = ctk.CTkLabel(result_container, text="等待预测",
+                                     font=ctk.CTkFont("Microsoft YaHei", size=11,
+                                                      weight="bold"),
+                                     text_color=COLORS['hint'])
+        result_status.pack(pady=(4, 8))
+
+        # Horizontal mini-cards for each forecast step
+        cards_frame = ctk.CTkFrame(result_container, fg_color="transparent")
+        cards_frame.pack(pady=(0, 4))
+
+        # Placeholder cards (shown before prediction, ModernMetricsCard style)
+        placeholder_cards = []
+        num_cards = 1 if has_external else fh
+        for step in range(num_cards):
+            card = ctk.CTkFrame(cards_frame, fg_color="#FFFFFF", corner_radius=8,
+                                border_width=1, border_color="#E5E7EB",
+                                width=110, height=68)
+            card.pack(side=tk.LEFT, padx=8, pady=(0, 8))
+            card.pack_propagate(False)
+
+            step_label = "t+1" if has_external else f"t+{step + 1}"
+            ctk.CTkLabel(card, text=step_label,
+                         font=ctk.CTkFont("Microsoft YaHei", size=11),
+                         text_color=COLORS['hint']).pack(pady=(8, 0))
+            ctk.CTkLabel(card, text="--",
+                         font=ctk.CTkFont("Microsoft YaHei", size=16, weight="bold"),
+                         text_color=COLORS['hint']).pack(pady=(0, 8))
+
+            placeholder_cards.append(card)
+
+        def on_forecast():
+            try:
+                window = np.zeros((lag_window, n_in))
+                for t in range(lag_window):
+                    for fi in range(n_in):
+                        raw = entries[(t, fi)].get().strip()
+                        if not raw:
+                            result_status.configure(
+                                text=f"请输入 t-{t} 的 '{orig_input_feats[fi]}' 值",
+                                text_color="#EF4444")
+                            return
+                        try:
+                            window[t, fi] = float(raw)
+                        except ValueError:
+                            result_status.configure(
+                                text=f"t-{t} '{orig_input_feats[fi]}': '{raw}' 不是有效数字",
+                                text_color="#EF4444")
+                            return
+
+                try:
+                    if has_external:
+                        flat = []
+                        for fi in range(n_in):
+                            col_vals = window[:, fi]
+                            for lag_offset in range(lag_window):
+                                flat.append(col_vals[-(lag_offset + 1)])
+                        X_step = np.array(flat).reshape(1, -1)
+                        preds = mh.predict(X_step)
+                        all_preds = [preds.ravel()]
+                        total_steps = 1
+                    else:
+                        predictions = recursive_predict(mh, window, fh, n_in)
+                        all_preds = [predictions[s] for s in range(fh)]
+                        total_steps = fh
+
+                    # Update status
+                    result_status.configure(text="预测完成", text_color=COLORS['success'])
+
+                    # Rebuild result cards
+                    for card in placeholder_cards:
+                        card.destroy()
+                    placeholder_cards.clear()
+
+                    ts_card_h = 68 + max(0, (n_out - 1) * 18)
+                    for step in range(total_steps):
+                        card = ctk.CTkFrame(cards_frame, fg_color="#FFFFFF",
+                                            corner_radius=8,
+                                            border_width=1, border_color="#E5E7EB",
+                                            width=110, height=ts_card_h)
+                        card.pack(side=tk.LEFT, padx=8, pady=(0, 8))
+                        card.pack_propagate(False)
+
+                        step_label = "t+1" if has_external else f"t+{step + 1}"
+                        ctk.CTkLabel(card, text=step_label,
+                                     font=ctk.CTkFont("Microsoft YaHei", size=11),
+                                     text_color=COLORS['hint']).pack(pady=(6, 2))
+
+                        if n_out == 1:
+                            val = float(all_preds[step][0])
+                            ctk.CTkLabel(card, text=f"{val:.4f}",
+                                         font=ctk.CTkFont("Microsoft YaHei", size=18,
+                                                          weight="bold"),
+                                         text_color=COLORS['primary']).pack(
+                                             pady=(0, 8), padx=14)
+                        else:
+                            for oi, out_name in enumerate(output_feats):
+                                val = float(all_preds[step][oi])
+                                display = out_name[:8]
+                                ctk.CTkLabel(
+                                    card,
+                                    text=f"{display} {val:.4f}",
+                                    font=ctk.CTkFont("Microsoft YaHei", size=10),
+                                    text_color=COLORS['text']).pack(pady=2, padx=8)
+
+                except Exception as e:
+                    result_status.configure(text="预测失败", text_color="#EF4444")
+                    for card in placeholder_cards:
+                        card.destroy()
+                    placeholder_cards.clear()
+                    err_card = ctk.CTkFrame(cards_frame, fg_color="#FFFFFF",
+                                            corner_radius=8,
+                                            border_width=1, border_color="#EF4444",
+                                            width=110, height=68)
+                    err_card.pack(side=tk.LEFT, padx=8, pady=(0, 8))
+                    err_card.pack_propagate(False)
+                    ctk.CTkLabel(err_card, text=str(e)[:60],
+                                 font=ctk.CTkFont("Microsoft YaHei", size=11),
+                                 text_color="#EF4444").pack(pady=16, padx=12)
+                    placeholder_cards.append(err_card)
+            finally:
+                result_container.update_idletasks()
+
+        predict_btn.configure(command=on_forecast)
 
     def _center_popup(self, popup, width=300, height=120):
         """将弹窗居中显示在主窗口中央"""
