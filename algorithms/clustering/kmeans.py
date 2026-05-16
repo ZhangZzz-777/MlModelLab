@@ -21,6 +21,12 @@ ALGO_CONFIG = {
             "default": "k-means++",
             "tooltip": "'k-means++' 选择较好的初始中心，'random' 随机初始化。"
         },
+        "scaler_type": {
+            "type": "select",
+            "options": ["standard", "minmax", "robust"],
+            "default": "standard",
+            "tooltip": "特征缩放方式。'standard' 标准化(Z-score)，'minmax' 归一化(0~1)，'robust' 对异常值鲁棒(基于分位数)。"
+        },
     },
     "fixed_params": {
         "n_init": 10,

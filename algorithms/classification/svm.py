@@ -33,6 +33,12 @@ ALGO_CONFIG = {
             "default": True,
             "tooltip": "是否启用概率估计。开启会减慢训练速度，但预测时需要。"
         },
+        "class_weight": {
+            "type": "select",
+            "options": ["None", "balanced"],
+            "default": "None",
+            "tooltip": "类别权重。'balanced' 自动按样本比例调整各类的 C 值，适合类别不平衡。"
+        },
     },
     "fixed_params": {
         "random_state": 42,

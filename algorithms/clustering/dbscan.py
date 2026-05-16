@@ -23,6 +23,12 @@ ALGO_CONFIG = {
             "max": 50,
             "tooltip": "核心点所需的最小邻居数（含自身）。"
         },
+        "scaler_type": {
+            "type": "select",
+            "options": ["standard", "minmax", "robust"],
+            "default": "robust",
+            "tooltip": "特征缩放。DBSCAN 对异常值敏感，推荐 'robust'（基于分位数缩放）。"
+        },
     },
     "fixed_params": {},
 }

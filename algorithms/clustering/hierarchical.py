@@ -21,6 +21,12 @@ ALGO_CONFIG = {
             "default": "ward",
             "tooltip": "簇间距离度量。'ward' 最小化簇内方差，'complete' 最远邻，'average' 平均距离。"
         },
+        "scaler_type": {
+            "type": "select",
+            "options": ["standard", "minmax", "robust"],
+            "default": "standard",
+            "tooltip": "特征缩放。'ward' 方法需配合标准化使用。"
+        },
     },
     "fixed_params": {},
 }

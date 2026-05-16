@@ -109,32 +109,40 @@ class ModernMetricsCard(ctk.CTkFrame):
 class FeatureRow(ctk.CTkFrame):
     """特征选择行（选中高亮，严格对齐）"""
 
-    def __init__(self, master, feature_name, on_change_callback, show_output=True, **kwargs):
+    def __init__(self, master, feature_name, on_change_callback, show_output=True,
+                 is_numeric=True, is_unsupervised=False, **kwargs):
         super().__init__(master, fg_color="transparent", corner_radius=4, **kwargs)
 
         self.feature_name = feature_name
         self.on_change = on_change_callback
         self.show_output = show_output
+        self.is_numeric = is_numeric
 
-        # 特征名（固定宽度截断24字符，截断自动绑 ToolTip）
-        self.name_label = create_truncated_label(self, feature_name, 24,
+        # 无监督模式下非数值列：红色文字 + 禁用复选框 + 前置拦截
+        name_color = COLORS['text'] if is_numeric else "#EF4444"
+        prefix = "" if is_numeric else "⚠ "
+
+        self.name_label = create_truncated_label(self, prefix + feature_name, 24,
                             font=ctk.CTkFont("Microsoft YaHei", size=13),
-                            text_color=COLORS['text'],
+                            text_color=name_color,
                             label_width=200,
                             side=tk.LEFT, padx=(8, 0))
 
-        # 右侧固定区域：X勾选框 + Y勾选框（padding与表头一致）
+        # 右侧固定区域
         right_fixed = ctk.CTkFrame(self, fg_color="transparent")
-        right_fixed.pack(side=tk.RIGHT, padx=(0, 16))  # 预留滚动条宽度
+        right_fixed.pack(side=tk.RIGHT, padx=(0, 16))
 
-        # X输入复选框（只显示勾选框，无文字）
+        # X输入复选框：非数值列在无监督模式下禁用
+        cb_state = "disabled" if (is_unsupervised and not is_numeric) else "normal"
         self.input_var = tk.BooleanVar()
         self.input_cb = ctk.CTkCheckBox(
             right_fixed, text="", variable=self.input_var,
             width=20, checkbox_width=16, checkbox_height=16,
             command=self._on_check,
+            state=cb_state,
             fg_color=COLORS['primary'], hover_color="#005BB7",
-            border_color="#D1D5DB", corner_radius=3
+            border_color="#EF4444" if not is_numeric else "#D1D5DB",
+            corner_radius=3
         )
         x_padx = (0, 8) if show_output else (0, 0)
         self.input_cb.pack(side=tk.LEFT, padx=x_padx)
@@ -1060,15 +1068,20 @@ class MLTrainingApp:
             for row in self.feature_rows.values():
                 row.output_var.set(False)
                 row._update_style()
-            self.output_status.configure(
-                text=f"已选择: {len(self.input_features)}个特征 | "
-                     f"无监督模式无需选择Y列"
-            )
+            nn_count = sum(1 for r in self.feature_rows.values() if not r.is_numeric)
+            base = f"已选择: {len(self.input_features)}个特征 | 无监督模式无需选择Y列"
+            if nn_count > 0:
+                base += f" | ⚠ {nn_count}个非数值列已禁用(需开启OneHot编码)"
+            self.output_status.configure(text=base)
 
         if category_key != 'regression':
             # 非回归：强制关闭时序
             self.ts_toggle_var.set(False)
             self.is_time_series = False
+
+        # 聚类/降维：Label 编码会制造伪距离（北京=0,上海=1 → 距离=1），自动切换 OneHot
+        if not is_sup and self.data_handler.encode_method == 'label':
+            self._on_encode_change('OneHot')
 
         # ═══════════════════════════════════════════
         # 控件显隐控制
@@ -1305,10 +1318,16 @@ class MLTrainingApp:
         self.output_features = []
 
         show_y = is_supervised(self.current_category)
+        is_unsup = not show_y
+        df = self.data_handler.data
 
         for feat in self.data_handler.get_features():
+            is_num = True
+            if df is not None and feat in df.columns:
+                is_num = np.issubdtype(df[feat].dtype, np.number)
             row = FeatureRow(self.feature_list, feat, self._on_feature_change,
-                            show_output=show_y)
+                            show_output=show_y, is_numeric=is_num,
+                            is_unsupervised=is_unsup)
             row.pack(fill=tk.X, pady=1)
             self.feature_rows[feat] = row
 
@@ -1320,7 +1339,12 @@ class MLTrainingApp:
         self._update_status()
 
     def _update_status(self):
-        self.output_status.configure(text=f"已选择: {len(self.input_features)}个输入, {len(self.output_features)}个输出")
+        is_unsup = not is_supervised(self.current_category)
+        nn_count = sum(1 for r in self.feature_rows.values() if not r.is_numeric)
+        base = f"已选择: {len(self.input_features)}个输入, {len(self.output_features)}个输出"
+        if is_unsup and nn_count > 0:
+            base += f" | ⚠ {nn_count}个非数值列已禁用(需开启OneHot编码)"
+        self.output_status.configure(text=base)
 
     def _start_training(self):
         if self._training_in_progress:
@@ -1603,15 +1627,17 @@ class MLTrainingApp:
             self.root.after(0, lambda: self.progress.set(0))
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
+        except ImportError as e:
+            pkg = str(e).split()[-1] if str(e).split() else "?"
+            self.root.after(0, lambda en=str(e): self._show_error(
+                f"依赖缺失，请安装: pip install {pkg}", en))
+            self.root.after(0, self._reset)
+            self.root.after(0, self._clear_training_flag)
         except Exception as e:
             import traceback
             traceback.print_exc()
-            en_msg = str(e)
-            cn_prefix = "依赖缺失" if "ImportError" in en_msg else "训练失败"
-            cn_msg = f"{cn_prefix}: {en_msg}"
-            if "ImportError" in en_msg:
-                cn_msg += "\n请安装相关库: pip install ..."
-            self.root.after(0, lambda: self._show_error(cn_msg, en_msg))
+            self.root.after(0, lambda en=str(e): self._show_error(
+                f"训练失败: {en}", en))
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
 

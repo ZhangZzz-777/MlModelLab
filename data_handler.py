@@ -87,28 +87,29 @@ class DataHandler:
             logger.info("检测到类别列: %s", self.categorical_cols)
 
     def _handle_missing_values(self):
-        """处理缺失值（分类标签列用众数填充，避免均值污染）"""
+        """处理缺失值。
+        类别列→众数填充（编码必需）；整数型低基数列→众数填充；
+        连续数值列→跳过，留给 prepare_train_data 在划分后做 SimpleImputer，
+        避免训练集信息泄露到测试集。
+        """
+        # 数值列：仅填充类标签型列，连续列保留 NaN
         for col in self.numeric_cols:
             if not self.data[col].isnull().any():
                 continue
 
-            # 检查是否为类别标签伪装成数值列（如 0,1,2 的分类目标列）
             col_data = self.data[col].dropna()
             n_unique = col_data.nunique()
             is_integer_like = (col_data == col_data.round()).all()
 
             if is_integer_like and n_unique <= 10:
-                # 类标签列：用众数填充，避免均值产生 0.45 等非法标签
                 mode_val = col_data.mode()
                 fill_val = mode_val[0] if len(mode_val) > 0 else 0
                 self.data[col] = self.data[col].fillna(fill_val)
                 logger.info("已填充类别型数值缺失: %s (众数=%.0f, %d类)",
                             col, fill_val, n_unique)
-            else:
-                self.data[col] = self.data[col].fillna(col_data.mean())
-                logger.info("已填充缺失值: %s", col)
+            # 连续数值列不填充，留给 train_test_split 后 SimpleImputer 处理
 
-        # 类别列：用众数填充
+        # 类别列：用众数填充（编码必须无 NaN）
         for col in self.categorical_cols:
             if self.data[col].isnull().any():
                 mode_val = self.data[col].mode()[0] if len(self.data[col].mode()) > 0 else 'Unknown'

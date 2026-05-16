@@ -21,6 +21,12 @@ ALGO_CONFIG = {
             "default": "rbf",
             "tooltip": "构建相似度图的方法。'rbf' 使用高斯核，'nearest_neighbors' 使用近邻图。"
         },
+        "scaler_type": {
+            "type": "select",
+            "options": ["standard", "minmax", "robust"],
+            "default": "standard",
+            "tooltip": "特征缩放。RBF 核对特征尺度敏感，推荐标准化。"
+        },
     },
     "fixed_params": {
         "assign_labels": "kmeans",

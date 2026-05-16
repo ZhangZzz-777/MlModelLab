@@ -37,6 +37,12 @@ ALGO_CONFIG = {
             "step": 0.01,
             "tooltip": "后剪枝复杂度参数，值越大剪枝越激进。"
         },
+        "class_weight": {
+            "type": "select",
+            "options": ["None", "balanced"],
+            "default": "None",
+            "tooltip": "类别权重。'balanced' 自动加权少数类，适合类别不平衡。"
+        },
     },
     "fixed_params": {
         "random_state": 42,

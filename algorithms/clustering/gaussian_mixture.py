@@ -21,6 +21,12 @@ ALGO_CONFIG = {
             "default": "full",
             "tooltip": "协方差类型。'full' 最灵活，'spherical' 最简单（各向同性）。"
         },
+        "scaler_type": {
+            "type": "select",
+            "options": ["standard", "minmax", "robust"],
+            "default": "standard",
+            "tooltip": "特征缩放。GMM 对特征尺度敏感，推荐标准化。"
+        },
     },
     "fixed_params": {
         "n_init": 1,

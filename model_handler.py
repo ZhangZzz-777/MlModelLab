@@ -212,6 +212,10 @@ class ModelHandler:
                 else:
                     processed[key] = bool(value)
 
+            # class_weight: 'None' → None
+            elif key == 'class_weight':
+                processed[key] = None if value in ('None', 'none', '') else value
+
             # max_features: 'all' → None
             elif key == 'max_features':
                 if value in ['sqrt', 'log2']:
@@ -259,12 +263,12 @@ class ModelHandler:
 
         if 'XGBoost' in name:
             if not HAS_XGBOOST:
-                raise ImportError("XGBoost未安装，请运行: pip install xgboost")
+                raise ImportError("XGBoost is not installed. Please run: pip install xgboost")
             return xgb.XGBRegressor(**params)
 
         elif 'LightGBM' in name:
             if not HAS_LIGHTGBM:
-                raise ImportError("LightGBM未安装，请运行: pip install lightgbm")
+                raise ImportError("LightGBM is not installed. Please run: pip install lightgbm")
             return lgb.LGBMRegressor(**params)
 
         elif 'GBDT' in name:
@@ -307,12 +311,12 @@ class ModelHandler:
 
         if 'XGBoost' in name:
             if not HAS_XGBOOST:
-                raise ImportError("XGBoost未安装，请运行: pip install xgboost")
+                raise ImportError("XGBoost is not installed. Please run: pip install xgboost")
             return xgb.XGBClassifier(**params)
 
         elif 'LightGBM' in name:
             if not HAS_LIGHTGBM:
-                raise ImportError("LightGBM未安装，请运行: pip install lightgbm")
+                raise ImportError("LightGBM is not installed. Please run: pip install lightgbm")
             return lgb.LGBMClassifier(**params)
 
         elif 'GBDT' in name:
@@ -440,10 +444,10 @@ class ModelHandler:
             }
         else:
             result = {
-                'R2': r2_score(y_true, y_pred),
-                'MAE': mean_absolute_error(y_true, y_pred),
-                'MSE': mean_squared_error(y_true, y_pred),
-                'RMSE': np.sqrt(mean_squared_error(y_true, y_pred)),
+                'R2': r2_score(y_true, y_pred, multioutput='uniform_average'),
+                'MAE': mean_absolute_error(y_true, y_pred, multioutput='uniform_average'),
+                'MSE': mean_squared_error(y_true, y_pred, multioutput='uniform_average'),
+                'RMSE': np.sqrt(mean_squared_error(y_true, y_pred, multioutput='uniform_average')),
             }
             if include_time_series_metrics:
                 from time_series import calculate_mape, calculate_smape
@@ -552,7 +556,9 @@ class ClusterHandler:
         full_params = config.get("fixed_params", {}).copy()
         if params:
             full_params.update(params)
-        # params 中的 default 值已在UI收集时应用，这里只更新用户显式修改的值
+
+        # 提取缩放器类型（不传给 sklearn 构造函数）
+        scaler_type = full_params.pop('scaler_type', 'standard')
 
         name = self.model_name
 
@@ -569,8 +575,18 @@ class ClusterHandler:
         else:
             raise ValueError(f"不支持的聚类算法: {name}")
 
-        # 缩放器和填充器始终创建（从config读取是否需要缩放）
-        self.scaler = StandardScaler() if config.get("needs_scaling", True) else None
+        # 缩放器：根据 scaler_type 创建对应缩放器
+        if config.get("needs_scaling", True):
+            if scaler_type == 'minmax':
+                from sklearn.preprocessing import MinMaxScaler
+                self.scaler = MinMaxScaler()
+            elif scaler_type == 'robust':
+                from sklearn.preprocessing import RobustScaler
+                self.scaler = RobustScaler()
+            else:
+                self.scaler = StandardScaler()
+        else:
+            self.scaler = None
         self.imputer = SimpleImputer(strategy='mean')
 
         return self.model
@@ -768,7 +784,9 @@ class DimReductionHandler:
             self.model = TSNE(**full_params)
         elif 'UMAP' in name:
             if not HAS_UMAP:
-                raise ImportError("UMAP未安装，请运行: pip install umap-learn")
+                raise ImportError(
+                    "UMAP is not installed. Please run: pip install umap-learn"
+                )
             self.model = _umap.UMAP(**full_params)
         else:
             raise ValueError(f"不支持的降维算法: {name}")

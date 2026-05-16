@@ -28,6 +28,12 @@ ALGO_CONFIG = {
             "default": "sqrt",
             "tooltip": "每棵树使用的特征比例，sqrt/log2增加随机性。"
         },
+        "class_weight": {
+            "type": "select",
+            "options": ["None", "balanced"],
+            "default": "None",
+            "tooltip": "类别权重。'balanced' 自动按样本比例加权，适合类别不平衡数据。"
+        },
     },
     "fixed_params": {
         "random_state": 42,
