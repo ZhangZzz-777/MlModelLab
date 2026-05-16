@@ -30,6 +30,7 @@ class DataHandler:
         self.encoders: Dict = {}  # 存储编码器
         self.imputer: Optional[SimpleImputer] = None
         self._preprocessed_data: Optional[pd.DataFrame] = None
+        self.encode_method: str = 'label'  # 'label' | 'onehot'
 
     def load_file(self, file_path: str) -> pd.DataFrame:
         """加载单个CSV或Excel文件"""
@@ -86,11 +87,25 @@ class DataHandler:
             logger.info("检测到类别列: %s", self.categorical_cols)
 
     def _handle_missing_values(self):
-        """处理缺失值"""
-        # 数值列：用均值填充
+        """处理缺失值（分类标签列用众数填充，避免均值污染）"""
         for col in self.numeric_cols:
-            if self.data[col].isnull().any():
-                self.data[col] = self.data[col].fillna(self.data[col].mean())
+            if not self.data[col].isnull().any():
+                continue
+
+            # 检查是否为类别标签伪装成数值列（如 0,1,2 的分类目标列）
+            col_data = self.data[col].dropna()
+            n_unique = col_data.nunique()
+            is_integer_like = (col_data == col_data.round()).all()
+
+            if is_integer_like and n_unique <= 10:
+                # 类标签列：用众数填充，避免均值产生 0.45 等非法标签
+                mode_val = col_data.mode()
+                fill_val = mode_val[0] if len(mode_val) > 0 else 0
+                self.data[col] = self.data[col].fillna(fill_val)
+                logger.info("已填充类别型数值缺失: %s (众数=%.0f, %d类)",
+                            col, fill_val, n_unique)
+            else:
+                self.data[col] = self.data[col].fillna(col_data.mean())
                 logger.info("已填充缺失值: %s", col)
 
         # 类别列：用众数填充
@@ -101,14 +116,35 @@ class DataHandler:
                 logger.info("已填充类别缺失值: %s", col)
 
     def _encode_categorical_columns(self):
-        """自动对类别列进行 LabelEncoder 编码（原地修改 self.data）"""
+        """自动对类别列进行编码（原地修改 self.data）"""
         if not self.categorical_cols:
             return
+        if self.encode_method == 'onehot':
+            self._apply_onehot_encoding()
+        else:
+            self._apply_label_encoding()
+
+    def _apply_label_encoding(self):
+        """LabelEncoder: 每列映射为 0..n_classes-1，适合树模型"""
         for col in self.categorical_cols:
             encoder = LabelEncoder()
             self.data[col] = encoder.fit_transform(self.data[col].astype(str))
             self.encoders[col] = encoder
-            logger.info("已自动编码类别列: %s (%d 类)", col, len(encoder.classes_))
+            logger.info("Label编码: %s (%d 类)", col, len(encoder.classes_))
+        self.numeric_cols = list(self.data.columns)
+        self.categorical_cols = []
+
+    def _apply_onehot_encoding(self):
+        """OneHotEncoder: 每类展开为独立 0/1 列，适合线性模型和神经网络"""
+        for col in self.categorical_cols:
+            encoder = OneHotEncoder(sparse_output=False, handle_unknown='ignore')
+            encoded = encoder.fit_transform(self.data[[col]].astype(str))
+            new_cols = [f"{col}_{cat}" for cat in encoder.categories_[0]]
+            encoded_df = pd.DataFrame(encoded, columns=new_cols, index=self.data.index)
+            self.data = self.data.drop(col, axis=1)
+            self.data = pd.concat([self.data, encoded_df], axis=1)
+            self.encoders[col] = encoder
+            logger.info("OneHot编码: %s → %d 列", col, len(new_cols))
         self.numeric_cols = list(self.data.columns)
         self.categorical_cols = []
 

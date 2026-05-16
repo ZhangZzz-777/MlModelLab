@@ -21,28 +21,25 @@ import numpy as np
 import threading
 
 from data_handler import DataHandler
-from model_handler import ModelHandler, TrainingCancelled
+from model_handler import (ModelHandler, ClusterHandler,
+                           DimReductionHandler, TrainingCancelled)
 
-# 动态加载算法配置
-from algorithms import ALGO_CONFIGS, GLOBAL_ITER_MAPPING
-
-# 转换为UI兼容格式
-ALGO_CONFIG = {}
-for algo_name, config in ALGO_CONFIGS.items():
-    ALGO_CONFIG[algo_name] = {
-        'params': config.get('params', {}),
-        'description': config.get('description', ''),
-        'is_neural_network': config.get('is_neural_network', False),
-        'default_layers': config.get('default_layers', 2),
-        'default_neurons': config.get('default_neurons', [100, 50]),
-    }
+# 动态加载算法配置 — 新 API
+from algorithms import (
+    ALGO_CONFIGS,
+    GLOBAL_ITER_MAPPING,
+    get_categories,
+    get_category_label,
+    get_algorithms_by_category,
+    is_supervised,
+)
 
 
 # ========== 颜色配置 ==========
 COLORS = {
     'title': '#2D3436',        # 标题深色
     'text': '#374151',         # 正文
-    'hint': '#9CA3AF',         # 占位提示（更淡）
+    'hint': '#6B7280',         # 占位提示（满足 WCAG AA 对比度要求）
     'primary': '#007AFF',      # 主色蓝
     'success': '#10B981',      # 成功绿
     'warning': '#F59E0B',      # 警告橙
@@ -112,22 +109,19 @@ class ModernMetricsCard(ctk.CTkFrame):
 class FeatureRow(ctk.CTkFrame):
     """特征选择行（选中高亮，严格对齐）"""
 
-    def __init__(self, master, feature_name, on_change_callback, **kwargs):
+    def __init__(self, master, feature_name, on_change_callback, show_output=True, **kwargs):
         super().__init__(master, fg_color="transparent", corner_radius=4, **kwargs)
 
         self.feature_name = feature_name
         self.on_change = on_change_callback
+        self.show_output = show_output
 
-        # 特征名（固定宽度截断24字符，保证对齐）
-        display_name = feature_name if len(feature_name) <= 24 else feature_name[:24] + ".."
-
-        self.name_label = ctk.CTkLabel(
-            self, text=display_name,
-            font=ctk.CTkFont("Microsoft YaHei", size=13),
-            anchor="w", text_color=COLORS['text'],
-            width=200  # 固定宽度确保对齐
-        )
-        self.name_label.pack(side=tk.LEFT, padx=(8, 0))
+        # 特征名（固定宽度截断24字符，截断自动绑 ToolTip）
+        self.name_label = create_truncated_label(self, feature_name, 24,
+                            font=ctk.CTkFont("Microsoft YaHei", size=13),
+                            text_color=COLORS['text'],
+                            label_width=200,
+                            side=tk.LEFT, padx=(8, 0))
 
         # 右侧固定区域：X勾选框 + Y勾选框（padding与表头一致）
         right_fixed = ctk.CTkFrame(self, fg_color="transparent")
@@ -142,9 +136,10 @@ class FeatureRow(ctk.CTkFrame):
             fg_color=COLORS['primary'], hover_color="#005BB7",
             border_color="#D1D5DB", corner_radius=3
         )
-        self.input_cb.pack(side=tk.LEFT, padx=(0, 8))
+        x_padx = (0, 8) if show_output else (0, 0)
+        self.input_cb.pack(side=tk.LEFT, padx=x_padx)
 
-        # Y输出复选框（只显示勾选框，无文字）
+        # Y输出复选框（仅监督学习显示，Pitfall 8）
         self.output_var = tk.BooleanVar()
         self.output_cb = ctk.CTkCheckBox(
             right_fixed, text="", variable=self.output_var,
@@ -153,33 +148,122 @@ class FeatureRow(ctk.CTkFrame):
             fg_color=COLORS['success'], hover_color="#059669",
             border_color="#D1D5DB", corner_radius=3
         )
-        self.output_cb.pack(side=tk.LEFT)
+        if self.show_output:
+            self.output_cb.pack(side=tk.LEFT)
 
     def _on_check(self):
         self._update_style()
         self.on_change()
 
     def _update_style(self):
-        """选中时改变背景色"""
+        """选中时改变背景色 + 文字颜色/字重（双重视觉反馈）"""
         is_input = self.input_var.get()
         is_output = self.output_var.get()
 
-        # 背景色（不显示文字标签）
         if is_input and is_output:
             self.configure(fg_color="#E0E7FF")  # 混合色
+            self.name_label.configure(text_color="#3730A3", font=ctk.CTkFont("Microsoft YaHei", size=13, weight="bold"))
         elif is_input:
             self.configure(fg_color=COLORS['selected_input'])
+            self.name_label.configure(text_color=COLORS['primary'], font=ctk.CTkFont("Microsoft YaHei", size=13, weight="bold"))
         elif is_output:
             self.configure(fg_color=COLORS['selected_output'])
+            self.name_label.configure(text_color=COLORS['success'], font=ctk.CTkFont("Microsoft YaHei", size=13, weight="bold"))
         else:
             self.configure(fg_color="transparent")
+            self.name_label.configure(text_color=COLORS['text'], font=ctk.CTkFont("Microsoft YaHei", size=13))
 
     def get_state(self):
         return {'input': self.input_var.get(), 'output': self.output_var.get()}
 
 
+# ========== 悬停提示工具类 ==========
+class ToolTip:
+    """鼠标悬停显示完整文本的提示框（解决特征名截断问题）"""
+
+    def __init__(self, widget, text, delay_ms=400):
+        self.widget = widget
+        self.text = text
+        self.delay_ms = delay_ms
+        self.tip_window = None
+        self._after_id = None
+        widget.bind('<Enter>', self._schedule_show)
+        widget.bind('<Leave>', self._hide)
+        widget.bind('<Button-1>', self._hide)
+
+        # 绑定父窗口销毁事件，防止模态弹窗关闭后 ToolTip 幽灵残留
+        parent = widget.winfo_toplevel()
+        if parent:
+            parent.bind('<Destroy>', lambda e: self._destroy())
+
+    def _schedule_show(self, event=None):
+        self._after_id = self.widget.after(self.delay_ms, self._show)
+
+    def _show(self):
+        if self.tip_window:
+            return
+        x = self.widget.winfo_rootx() + 10
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.tip_window = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        tw.attributes('-topmost', True)
+        label = tk.Label(tw, text=self.text, justify=tk.LEFT,
+                         background="#FFFFE0", foreground="#374151",
+                         relief=tk.SOLID, borderwidth=1,
+                         font=('Microsoft YaHei', 10),
+                         wraplength=400)
+        label.pack(padx=4, pady=2)
+
+    def _hide(self, event=None):
+        if self._after_id:
+            self.widget.after_cancel(self._after_id)
+            self._after_id = None
+        if self.tip_window:
+            self.tip_window.destroy()
+            self.tip_window = None
+
+    def _destroy(self):
+        """父窗口销毁时强制清理 ToolTip"""
+        if self._after_id:
+            self.widget.after_cancel(self._after_id)
+            self._after_id = None
+        if self.tip_window:
+            try:
+                self.tip_window.destroy()
+            except tk.TclError:
+                pass
+            self.tip_window = None
+
+
+# ========== 公共工具：统管截断标签 + ToolTip ==========
+def create_truncated_label(parent, text, max_len, font=None, text_color=None,
+                           label_width=None, anchor="w", **pack_kwargs):
+    """
+    创建标签，超长自动截断并绑定 ToolTip。
+    所有界面中出现 ".." 的地方统一走这个入口，杜绝遗漏。
+    """
+    display = text if len(text) <= max_len else text[:max_len] + ".."
+    kwargs = dict(anchor=anchor)
+    if font:
+        kwargs['font'] = font
+    if text_color:
+        kwargs['text_color'] = text_color
+    if label_width:
+        kwargs['width'] = label_width
+
+    label = ctk.CTkLabel(parent, text=display, **kwargs)
+    if pack_kwargs:
+        label.pack(**pack_kwargs)
+
+    if len(text) > max_len:
+        ToolTip(label, text)  # 截断即绑定，无遗漏
+
+    return label
+
+
 class MLTrainingApp:
-    """KNN模型训练应用"""
+    """机器学习训练应用"""
 
     def __init__(self):
         ctk.set_appearance_mode("light")
@@ -192,13 +276,22 @@ class MLTrainingApp:
 
         self.data_handler = DataHandler()
         self.model_handler = ModelHandler()
+        self.cluster_handler = None      # 聚类处理器（按需创建）
+        self.dim_reduction_handler = None  # 降维处理器（按需创建）
+        self._active_handler = self.model_handler  # 当前活跃的处理器引用
 
         self.file_path = None
         self.input_features = []
         self.output_features = []
         self.metrics = None
+        self.cluster_metrics = None
         self.feature_rows = {}
-        self.current_algo = sorted(ALGO_CONFIG.keys())[0]  # 字典序第一个算法
+
+        # 两级算法选择状态
+        self.current_category = 'regression'
+        self.current_algo = ''
+        self.current_algo_key = ''
+
         self.param_widgets = {}
 
         # 时间序列状态
@@ -256,13 +349,20 @@ class MLTrainingApp:
                                          text_color=COLORS['hint'])
         self.status_label.pack(side=tk.RIGHT, padx=20)
 
+        # 内存监控标签（极简：仅显示 RSS 占用）
+        self.mem_label = ctk.CTkLabel(navbar, text="",
+                                       font=ctk.CTkFont("Microsoft YaHei", size=10),
+                                       text_color=COLORS['hint'])
+        self.mem_label.pack(side=tk.RIGHT, padx=(0, 8))
+        self._update_mem_display()
+
         # 主内容区 - 4:6 黄金非对称布局
         main = ctk.CTkFrame(self.root, fg_color="#F0F2F5")
         main.pack(fill=tk.BOTH, expand=True, padx=20, pady=20)  # 统一外边距20px
 
-        # 将主容器划分为10个等宽列单位
-        main.grid_columnconfigure(0, weight=4)   # 左侧特征选择池占4单位 (40%)
-        main.grid_columnconfigure(1, weight=6)   # 右侧算法实验层占6单位 (60%)
+        # uniform 保证严格 4:6 比例，不受子控件内容变化影响
+        main.grid_columnconfigure(0, weight=4, uniform="main_col")
+        main.grid_columnconfigure(1, weight=6, uniform="main_col")
         main.grid_rowconfigure(0, weight=1)
 
         # 两卡片之间保持20px间距
@@ -293,15 +393,15 @@ class MLTrainingApp:
         header_right = ctk.CTkFrame(header_row, fg_color="transparent")
         header_right.pack(side=tk.RIGHT)
 
-        ctk.CTkLabel(header_right, text="X",
+        self.header_x_label = ctk.CTkLabel(header_right, text="X",
                     font=ctk.CTkFont("Microsoft YaHei", size=13, weight="bold"),
-                    text_color=COLORS['title'], width=20, anchor="center"
-        ).pack(side=tk.LEFT, padx=(0, 8))
+                    text_color=COLORS['title'], width=20, anchor="center")
+        self.header_x_label.pack(side=tk.LEFT, padx=(0, 8))
 
-        ctk.CTkLabel(header_right, text="Y",
+        self.header_y_label = ctk.CTkLabel(header_right, text="Y",
                     font=ctk.CTkFont("Microsoft YaHei", size=13, weight="bold"),
-                    text_color=COLORS['title'], width=20, anchor="center"
-        ).pack(side=tk.LEFT)
+                    text_color=COLORS['title'], width=20, anchor="center")
+        self.header_y_label.pack(side=tk.LEFT)
 
         self.feature_list = ctk.CTkScrollableFrame(feature, fg_color="#F9FAFB", corner_radius=6)
         self.feature_list.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
@@ -309,7 +409,25 @@ class MLTrainingApp:
         self.output_status = ctk.CTkLabel(feature, text="已选择: 0个输入, 0个输出",
                                           font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
                                           text_color=COLORS['text'])
-        self.output_status.pack(anchor=tk.W, padx=10, pady=(6, 12))
+        self.output_status.pack(anchor=tk.W, padx=10, pady=(6, 4))
+
+        # 编码方式选择（Label vs OneHot）
+        encode_row = ctk.CTkFrame(feature, fg_color="transparent")
+        encode_row.pack(fill=tk.X, padx=10, pady=(0, 12))
+        ctk.CTkLabel(encode_row, text="编码方式",
+                    font=ctk.CTkFont("Microsoft YaHei", size=11),
+                    text_color=COLORS['hint']).pack(side=tk.LEFT)
+        self.encode_var = ctk.StringVar(value="Label")
+        self.encode_menu = ctk.CTkOptionMenu(
+            encode_row, variable=self.encode_var,
+            values=["Label", "OneHot"],
+            font=ctk.CTkFont("Microsoft YaHei", size=11),
+            width=72, height=24, corner_radius=5,
+            fg_color="#E5E7EB", button_color="#D1D5DB",
+            text_color=COLORS['text'],
+            command=self._on_encode_change
+        )
+        self.encode_menu.pack(side=tk.LEFT, padx=8)
 
         return panel
 
@@ -325,33 +443,59 @@ class MLTrainingApp:
         top_frame = ctk.CTkFrame(panel, fg_color="#FFFFFF")
         top_frame.grid(row=0, column=0, sticky="nsew", padx=20, pady=(20, 0))
 
-        # 算法选择（下拉框 + 时间序列开关同行）
-        ctk.CTkLabel(top_frame, text="算法选择",
+        # ── 任务类别选择行 ──
+        ctk.CTkLabel(top_frame, text="任务类别",
                     font=ctk.CTkFont("Microsoft YaHei", size=15, weight="bold"),
                     text_color=COLORS['title']).pack(anchor=tk.W, pady=(0, 8))
 
+        cat_row = ctk.CTkFrame(top_frame, fg_color="transparent")
+        cat_row.pack(fill=tk.X, pady=(0, 8))
+
+        categories = get_categories()
+        category_labels = [get_category_label(c) for c in categories]
+
+        self.category_var = ctk.StringVar(value=category_labels[1])  # 默认"回归算子"
+        self.category_menu = ctk.CTkOptionMenu(
+            cat_row, variable=self.category_var,
+            values=category_labels,
+            font=ctk.CTkFont("Microsoft YaHei", size=12),
+            width=100, height=34, corner_radius=8,
+            fg_color=COLORS['primary'], button_color="#005BB7",
+            dropdown_fg_color="#FFFFFF",
+            command=self._on_category_change
+        )
+        self.category_menu.pack(side=tk.LEFT)
+
+        # ── 算法选择行 ──
         algo_row = ctk.CTkFrame(top_frame, fg_color="transparent")
         algo_row.pack(fill=tk.X, pady=(0, 12))
 
-        self.algo_menu = ctk.CTkOptionMenu(algo_row, values=sorted(ALGO_CONFIG.keys()),
-                                           font=ctk.CTkFont("Microsoft YaHei", size=12),
-                                           width=160, height=34, corner_radius=8,
-                                           fg_color=COLORS['primary'], button_color="#005BB7",
-                                           dropdown_fg_color="#FFFFFF",
-                                           command=self._on_algo_change)
-        self.algo_menu.set(self.current_algo)
-        self.algo_menu.pack(side=tk.LEFT)
+        ctk.CTkLabel(algo_row, text="算法选择", width=60, anchor="w",
+                    font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
+                    text_color=COLORS['title']).pack(side=tk.LEFT)
 
-        # 训练中参数锁定提示条（初始隐藏）
-        self.lock_notice = ctk.CTkLabel(
-            top_frame,
-            text="⏳ 模型训练中，所有参数已锁定不可修改",
-            font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
-            text_color="#FFFFFF",
-            fg_color=COLORS['warning'],
-            corner_radius=6,
+        self.algo_var = ctk.StringVar()
+        self.algo_menu = ctk.CTkOptionMenu(
+            algo_row, variable=self.algo_var,
+            values=[],  # 由 _on_category_change 动态填充
+            font=ctk.CTkFont("Microsoft YaHei", size=12),
+            width=200, height=34, corner_radius=8,
+            fg_color=COLORS['primary'], button_color="#005BB7",
+            dropdown_fg_color="#FFFFFF",
+            command=self._on_algo_change
         )
+        self.algo_menu.pack(side=tk.LEFT, padx=4)
 
+        # 训练中参数锁定提示条（初始隐藏 — CTkFrame 包裹确保 fill=X 生效）
+        self.lock_notice = ctk.CTkFrame(top_frame, fg_color=COLORS['warning'],
+                                        corner_radius=6)
+        ctk.CTkLabel(self.lock_notice,
+                     text="⏳ 模型训练中，所有参数已锁定不可修改",
+                     font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
+                     text_color="#FFFFFF",
+                     ).pack(padx=12, pady=6)
+
+        # 时间序列开关（仅回归类别可见，由 _switch_task_mode 控制显隐）
         self.ts_toggle_var = tk.BooleanVar(value=False)
         self.ts_toggle = ctk.CTkSwitch(
             algo_row, text="时间序列预测模式",
@@ -363,14 +507,14 @@ class MLTrainingApp:
         self.ts_toggle.pack(side=tk.LEFT, padx=16)
 
         # 参数配置区（填充剩余空间，紧贴训练控制栏）
-        param_card = ctk.CTkFrame(top_frame, fg_color=COLORS['card_bg'], corner_radius=8)
-        param_card.pack(fill=tk.BOTH, expand=True, pady=(0, 0))
+        self.param_card = ctk.CTkFrame(top_frame, fg_color=COLORS['card_bg'], corner_radius=8)
+        self.param_card.pack(fill=tk.BOTH, expand=True, pady=(0, 0))
 
-        ctk.CTkLabel(param_card, text="参数配置",
+        ctk.CTkLabel(self.param_card, text="参数配置",
                     font=ctk.CTkFont("Microsoft YaHei", size=14, weight="bold"),
                     text_color=COLORS['title']).pack(anchor=tk.W, padx=12, pady=(12, 6))
 
-        self.param_container = ctk.CTkScrollableFrame(param_card, fg_color="transparent")
+        self.param_container = ctk.CTkScrollableFrame(self.param_card, fg_color="transparent")
         self.param_container.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
 
         # TS 参数控件引用（由 _render_params 动态创建/销毁）
@@ -380,8 +524,6 @@ class MLTrainingApp:
         self.ts_fh_slider = None
         self.ts_fh_label = None
         self.ts_freq_dropdown = None
-
-        self._render_params(self.current_algo)
 
         # ===== 训练控制栏（独立一行，紧贴配置区和性能看板） =====
         ctrl_bar = ctk.CTkFrame(panel, fg_color="#FFFFFF", height=56)
@@ -446,16 +588,16 @@ class MLTrainingApp:
         self.algo_tag.pack(side=tk.LEFT, padx=12)
 
         # 指标卡片行
-        cards_frame = ctk.CTkFrame(bottom_frame, fg_color="transparent")
-        cards_frame.pack(fill=tk.X, pady=(0, 4))
+        self.cards_frame = ctk.CTkFrame(bottom_frame, fg_color="transparent")
+        self.cards_frame.pack(fill=tk.X, pady=(0, 4))
 
-        self.r2_card = ModernMetricsCard(cards_frame, "R²", metric_type="r2")
+        self.r2_card = ModernMetricsCard(self.cards_frame, "R²", metric_type="r2")
         self.r2_card.pack(side=tk.LEFT, padx=(0, 10), fill=tk.X, expand=True)
 
-        self.mae_card = ModernMetricsCard(cards_frame, "MAE")
+        self.mae_card = ModernMetricsCard(self.cards_frame, "MAE")
         self.mae_card.pack(side=tk.LEFT, padx=10, fill=tk.X, expand=True)
 
-        self.rmse_card = ModernMetricsCard(cards_frame, "RMSE")
+        self.rmse_card = ModernMetricsCard(self.cards_frame, "RMSE")
         self.rmse_card.pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
 
         # 时间序列指标卡片行（独立一行，初始隐藏，避免单行5卡片压缩）
@@ -467,10 +609,34 @@ class MLTrainingApp:
         self.smape_card = ModernMetricsCard(self.ts_cards_frame, "SMAPE (%)")
         self.smape_card.pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
 
+        # 聚类指标卡片行（初始隐藏，仅聚类类别显示）
+        self.cluster_cards_frame = ctk.CTkFrame(bottom_frame, fg_color="transparent")
+
+        self.silhouette_card = ModernMetricsCard(self.cluster_cards_frame, "轮廓系数")
+        self.silhouette_card.pack(side=tk.LEFT, padx=(0, 10), fill=tk.X, expand=True)
+
+        self.db_card = ModernMetricsCard(self.cluster_cards_frame, "DB指数")
+        self.db_card.pack(side=tk.LEFT, padx=10, fill=tk.X, expand=True)
+
+        self.cluster_count_card = ModernMetricsCard(self.cluster_cards_frame, "簇数")
+        self.cluster_count_card.pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+
+        # 降维指标卡片行（初始隐藏，仅降维类别显示）
+        self.dim_reduction_cards_frame = ctk.CTkFrame(bottom_frame, fg_color="transparent")
+
+        self.variance_card = ModernMetricsCard(self.dim_reduction_cards_frame, "解释方差比")
+        self.variance_card.pack(side=tk.LEFT, padx=(0, 10), fill=tk.X, expand=True)
+
+        self.components_card = ModernMetricsCard(self.dim_reduction_cards_frame, "目标维度")
+        self.components_card.pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+
         # 说明文字
         ctk.CTkLabel(bottom_frame, text="训练完成后，指标将自动更新",
                     font=ctk.CTkFont("Microsoft YaHei", size=12),
                     text_color=COLORS['hint']).pack(anchor=tk.W)
+
+        # 初始化默认类别 → 触发算法列表填充和首屏渲染
+        self._on_category_change(self.category_var.get())
 
         return panel
 
@@ -482,7 +648,7 @@ class MLTrainingApp:
         self.param_widgets = {}
 
         # ===== 全局迭代参数（统一UI） =====
-        iter_config = GLOBAL_ITER_MAPPING.get(algo)
+        iter_config = GLOBAL_ITER_MAPPING.get(self.current_algo_key)
         if iter_config:
             iter_row = ctk.CTkFrame(self.param_container, fg_color="transparent")
             iter_row.pack(fill=tk.X, pady=(3, 8))
@@ -519,7 +685,7 @@ class MLTrainingApp:
                         text_color=COLORS['hint']).pack(side=tk.LEFT, padx=8)
 
         # ===== 神经网络特殊处理：层数 + 动态神经元输入 =====
-        algo_config = ALGO_CONFIG.get(algo, {})
+        algo_config = ALGO_CONFIGS.get(self.current_algo_key, {})
         if algo_config.get('is_neural_network'):
             default_layers = algo_config.get('default_layers', 2)
             default_neurons = algo_config.get('default_neurons', [100, 50])
@@ -573,12 +739,22 @@ class MLTrainingApp:
                                 font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
                                 text_color=COLORS['title']).pack(side=tk.LEFT)
 
-                    # 神经元数量输入框
+                    # 神经元数量输入框（含实时校验：非法输入边框变红）
                     default_val = default_vals[i] if default_vals and i < len(default_vals) else 64
                     entry = ctk.CTkEntry(row, width=80, height=24, corner_radius=5,
                                         fg_color="#E5E7EB", border_color="#D1D5DB",
                                         text_color=COLORS['text'])
                     entry.insert(0, str(default_val))
+                    # 实时校验：非纯正整数 → 红色边框警示
+                    def _make_validate(e):
+                        def _validate(event=None):
+                            raw = e.get().strip()
+                            if raw and raw.isdigit() and int(raw) > 0:
+                                e.configure(border_color="#D1D5DB")
+                            else:
+                                e.configure(border_color="#EF4444")
+                        return _validate
+                    entry.bind('<KeyRelease>', _make_validate(entry))
                     entry.pack(side=tk.LEFT, padx=8)
                     self.neuron_entries.append(entry)
 
@@ -633,45 +809,73 @@ class MLTrainingApp:
             row = ctk.CTkFrame(self.param_container, fg_color="transparent")
             row.pack(fill=tk.X, pady=3)
 
-            ctk.CTkLabel(row, text=cfg['label'], width=80, anchor="w",
+            ctk.CTkLabel(row, text=cfg.get('label', name), width=80, anchor="w",
                         font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
                         text_color=COLORS['title']).pack(side=tk.LEFT)
 
-            param_type = cfg.get('type', 'dropdown')
+            param_type = cfg.get('type', 'select')
             widget = None
 
-            if param_type == 'slider':
-                widget = ctk.CTkSlider(row, from_=cfg['min'], to=cfg['max'],
+            # float/int → slider+entry; select → dropdown; boolean → True/False dropdown
+            if param_type in ('slider', 'float', 'int'):
+                is_float = param_type == 'float' or name in float_params
+                slider = ctk.CTkSlider(row, from_=cfg['min'], to=cfg['max'],
                                        width=100, height=20, corner_radius=5,
                                        fg_color="#E5E7EB", progress_color=COLORS['primary'],
                                        button_color=COLORS['primary'])
-                widget.set(cfg['default'])
+                slider.set(cfg['default'])
 
-                if name in float_params:
+                if is_float:
                     default_text = f"{cfg['default']:.2f}"
-                    val_label = ctk.CTkLabel(row, text=default_text, width=40,
-                                            font=ctk.CTkFont("Microsoft YaHei", size=12))
-                    widget.configure(command=lambda v, l=val_label: l.configure(text=f"{v:.2f}"))
+                    val_entry = ctk.CTkEntry(row, width=55, height=24, corner_radius=4,
+                                            fg_color="#FFFFFF", border_color="#D1D5DB",
+                                            text_color=COLORS['text'],
+                                            font=ctk.CTkFont("Microsoft YaHei", size=11))
+                    val_entry.insert(0, default_text)
+                    slider.configure(command=lambda v, e=val_entry: self._slider_to_entry(v, e, is_float=True))
                 else:
-                    val_label = ctk.CTkLabel(row, text=str(int(cfg['default'])), width=30,
-                                            font=ctk.CTkFont("Microsoft YaHei", size=12))
-                    widget.configure(command=lambda v, l=val_label: l.configure(text=str(int(v))))
-                val_label.pack(side=tk.LEFT, padx=4)
+                    val_entry = ctk.CTkEntry(row, width=45, height=24, corner_radius=4,
+                                            fg_color="#FFFFFF", border_color="#D1D5DB",
+                                            text_color=COLORS['text'],
+                                            font=ctk.CTkFont("Microsoft YaHei", size=11))
+                    val_entry.insert(0, str(int(cfg['default'])))
+                    slider.configure(command=lambda v, e=val_entry: self._slider_to_entry(v, e, is_float=False))
 
-            elif param_type == 'dropdown':
+                val_entry.bind('<Return>',
+                    lambda e, s=slider, mn=cfg['min'], mx=cfg['max'], fl=is_float:
+                    self._entry_to_slider(e.widget, s, mn, mx, fl))
+                val_entry.bind('<FocusOut>',
+                    lambda e, s=slider, mn=cfg['min'], mx=cfg['max'], fl=is_float:
+                    self._entry_to_slider(e.widget, s, mn, mx, fl))
+
+                slider.pack(side=tk.LEFT, padx=8)
+                val_entry.pack(side=tk.LEFT, padx=4)
+                self.param_widgets[name] = val_entry
+                self.param_widgets[f'_slider_{name}'] = slider
+
+            elif param_type in ('dropdown', 'select'):
                 widget = ctk.CTkOptionMenu(row, values=cfg['options'],
                                            width=100, height=24, corner_radius=5,
                                            fg_color="#E5E7EB", button_color="#D1D5DB",
                                            text_color=COLORS['text'])
                 widget.set(cfg['default'])
+                widget.pack(side=tk.LEFT, padx=8)
+                self.param_widgets[name] = widget
+
+            elif param_type == 'boolean':
+                widget = ctk.CTkOptionMenu(row, values=["True", "False"],
+                                           width=100, height=24, corner_radius=5,
+                                           fg_color="#E5E7EB", button_color="#D1D5DB",
+                                           text_color=COLORS['text'])
+                widget.set(str(cfg['default']))
+                widget.pack(side=tk.LEFT, padx=8)
+                self.param_widgets[name] = widget
 
             elif param_type == 'entry':
                 widget = ctk.CTkEntry(row, width=100, height=24, corner_radius=5,
                                       fg_color="#E5E7EB", border_color="#D1D5DB",
                                       text_color=COLORS['text'])
                 widget.insert(0, str(cfg['default']))
-
-            if widget:
                 widget.pack(side=tk.LEFT, padx=8)
                 self.param_widgets[name] = widget
 
@@ -772,14 +976,196 @@ class MLTrainingApp:
                         font=ctk.CTkFont("Microsoft YaHei", size=10),
                         text_color=COLORS['hint']).pack(side=tk.LEFT, padx=4)
 
-    def _on_algo_change(self, algo):
-        self.current_algo = algo
-        self._render_params(algo)
+    # ─── 两级选择器回调 ───
+
+    def _on_category_change(self, selected_label):
+        """大类切换：分类/回归/聚类/降维 → 联动算法列表 + UI状态机"""
+        categories = get_categories()
+        category_key = None
+        for c in categories:
+            if get_category_label(c) == selected_label:
+                category_key = c
+                break
+        if category_key is None:
+            return
+
+        self.current_category = category_key
+
+        # 获取该类别下的所有算法并更新二级菜单
+        algos = get_algorithms_by_category(category_key)
+        algo_names = list(algos.keys())
+
+        self.algo_menu.configure(values=algo_names)
+        if algo_names:
+            self.algo_var.set(algo_names[0])
+            self._on_algo_change(algo_names[0])
+
+        # 驱动 UI 状态机（显隐控件、重置幽灵变量）
+        self._switch_task_mode(category_key)
+
+    def _on_algo_change(self, selected_algo_name):
+        """算法切换（在当前类别内）"""
+        self.current_algo = selected_algo_name
+        self.current_algo_key = f"{self.current_category}:{selected_algo_name}"
+        self._render_params(selected_algo_name)
 
     def _on_ts_toggle(self):
-        """时间序列模式切换"""
+        """时间序列模式切换（仅回归有效）"""
         self.is_time_series = self.ts_toggle_var.get()
         self._render_params(self.current_algo)
+
+    def _on_encode_change(self, method):
+        """编码方式切换：Label ↔ OneHot。如有已加载数据则重新编码并刷新特征列表。"""
+        old_method = self.data_handler.encode_method
+        new_method = 'label' if method == 'Label' else 'onehot'
+        if old_method == new_method:
+            return
+        self.data_handler.encode_method = new_method
+        if self.data_handler.data is not None:
+            # 重新加载数据以应用新的编码策略
+            try:
+                self.data_handler.load_file(self.file_path)
+                self._update_features()
+                # 更新时间序列日期列下拉框
+                if self.ts_date_dropdown is not None:
+                    date_cols = self.data_handler.get_potential_date_columns()
+                    if date_cols:
+                        self.ts_date_dropdown.configure(values=date_cols)
+                        self.ts_date_dropdown.set(date_cols[0])
+                self._show_info(
+                    f"已切换为{'OneHot独热编码' if new_method == 'onehot' else 'Label标签编码'}。\n"
+                    f"{'每类别展开为独立0/1列，适合线性模型/神经网络。' if new_method == 'onehot' else '每类别映射为整数，适合树模型。'}"
+                )
+            except Exception as e:
+                self._show_error(f"重新编码失败: {e}", str(e))
+                self.data_handler.encode_method = old_method  # 回滚
+
+    def _switch_task_mode(self, category_key):
+        """UI 状态机：控件显隐 + 幽灵变量重置 (P7/P8 坑点防护)"""
+        is_sup = is_supervised(category_key)
+
+        # ═══════════════════════════════════════════
+        # 幽灵变量重置 (Pitfall 7)
+        # ═══════════════════════════════════════════
+        if not is_sup:
+            # 无监督：强制关闭所有监督专属状态
+            self.ts_toggle_var.set(False)
+            self.is_time_series = False
+            self._has_external_vars = False
+            self._ts_last_window = None
+            self.test_ratio.set("0.2")
+            self.shuffle_var.set(True)
+            # 清空 Y 列选择
+            self.output_features = []
+            for row in self.feature_rows.values():
+                row.output_var.set(False)
+                row._update_style()
+            self.output_status.configure(
+                text=f"已选择: {len(self.input_features)}个特征 | "
+                     f"无监督模式无需选择Y列"
+            )
+
+        if category_key != 'regression':
+            # 非回归：强制关闭时序
+            self.ts_toggle_var.set(False)
+            self.is_time_series = False
+
+        # ═══════════════════════════════════════════
+        # 控件显隐控制
+        # ═══════════════════════════════════════════
+        if is_sup:
+            self.test_ratio.pack(side=tk.LEFT, padx=8)
+            self.shuffle_cb.pack(side=tk.LEFT, padx=8)
+            self.train_btn.configure(text="开始训练")
+            # 表头 Y 列显示
+            self.header_y_label.pack(side=tk.LEFT)
+            self.header_x_label.pack_forget()
+            self.header_x_label.pack(side=tk.LEFT, padx=(0, 8))
+        else:
+            self.test_ratio.pack_forget()
+            self.shuffle_cb.pack_forget()
+            action_text = "开始聚类" if category_key == 'clustering' else "开始降维"
+            self.train_btn.configure(text=action_text)
+            # 表头 Y 列隐藏，X 列移除多余间距
+            self.header_y_label.pack_forget()
+            self.header_x_label.pack_forget()
+            self.header_x_label.pack(side=tk.LEFT, padx=(0, 0))
+
+        # 时间序列开关（仅回归）
+        if category_key == 'regression':
+            self.ts_toggle.pack(side=tk.LEFT, padx=16)
+        else:
+            self.ts_toggle.pack_forget()
+
+        # 特征选择池 Y列表头 — 基于 FeatureRow 的 show_output 在 _update_features 中处理
+        # 这里先触发特征列表重建
+        if self.data_handler.data is not None:
+            self._update_features()
+
+        # 性能看板
+        self._switch_metrics_panel(category_key)
+
+    def _switch_metrics_panel(self, category_key):
+        """根据类别切换指标卡片行"""
+        self.cards_frame.pack_forget()
+        if hasattr(self, 'ts_cards_frame'):
+            self.ts_cards_frame.pack_forget()
+        if hasattr(self, 'cluster_cards_frame'):
+            self.cluster_cards_frame.pack_forget()
+        if hasattr(self, 'dim_reduction_cards_frame'):
+            self.dim_reduction_cards_frame.pack_forget()
+
+        if category_key in ('classification', 'regression'):
+            self.cards_frame.pack(fill=tk.X, pady=(0, 4))
+            if category_key == 'classification':
+                self.r2_card.set_title("F1")
+                self.mae_card.set_title("Accuracy")
+                self.rmse_card.set_title("--")
+            else:
+                self.r2_card.set_title("R²")
+                self.mae_card.set_title("MAE")
+                self.rmse_card.set_title("RMSE")
+        elif category_key == 'clustering':
+            if hasattr(self, 'cluster_cards_frame'):
+                self.cluster_cards_frame.pack(fill=tk.X, pady=(0, 4))
+        elif category_key == 'dimensionality_reduction':
+            if hasattr(self, 'dim_reduction_cards_frame'):
+                self.dim_reduction_cards_frame.pack(fill=tk.X, pady=(0, 4))
+
+        # 重置标签
+        self.algo_tag.configure(text="", text_color=COLORS['hint'])
+
+    @staticmethod
+    def _slider_to_entry(value, entry, is_float):
+        """Slider → Entry: 拖动滑块时同步更新输入框"""
+        if is_float:
+            entry.delete(0, 'end')
+            entry.insert(0, f"{value:.2f}")
+        else:
+            entry.delete(0, 'end')
+            entry.insert(0, str(int(value)))
+
+    @staticmethod
+    def _entry_to_slider(entry, slider, min_val, max_val, is_float):
+        """Entry → Slider: 手动输入数值时同步滑块位置。非法输入自动回滚。"""
+        raw = entry.get().strip()
+        if not raw:
+            # 空输入 → 回滚到当前滑块值
+            cur = slider.get()
+            entry.delete(0, 'end')
+            entry.insert(0, f"{cur:.2f}" if is_float else str(int(cur)))
+            return
+        try:
+            val = float(raw)
+            val = max(min_val, min(max_val, val))
+            slider.set(val)
+            entry.delete(0, 'end')
+            entry.insert(0, f"{val:.2f}" if is_float else str(int(val)))
+        except ValueError:
+            # 非法字符 → 回滚到当前滑块值
+            cur = slider.get()
+            entry.delete(0, 'end')
+            entry.insert(0, f"{cur:.2f}" if is_float else str(int(cur)))
 
     @staticmethod
     def _parse_param_value(val):
@@ -815,7 +1201,7 @@ class MLTrainingApp:
                     self.ts_date_dropdown.configure(values=date_cols)
                     self.ts_date_dropdown.set(date_cols[0])
         except Exception as e:
-            self._show_error(f"加载失败: {e}")
+            self._show_error(f"加载失败: {e}", str(e))
 
     def _preview_data(self):
         """弹出窗口预览数据 - 使用Treeview表格支持双向滚动和列宽调整"""
@@ -918,8 +1304,11 @@ class MLTrainingApp:
         self.input_features = []
         self.output_features = []
 
+        show_y = is_supervised(self.current_category)
+
         for feat in self.data_handler.get_features():
-            row = FeatureRow(self.feature_list, feat, self._on_feature_change)
+            row = FeatureRow(self.feature_list, feat, self._on_feature_change,
+                            show_output=show_y)
             row.pack(fill=tk.X, pady=1)
             self.feature_rows[feat] = row
 
@@ -937,53 +1326,125 @@ class MLTrainingApp:
         if self._training_in_progress:
             return
         if self.data_handler.data is None:
-            self._show_error("请先上传数据！")
+            self._show_error("请先上传数据！", "Please upload a dataset first.")
             return
         if not self.input_features:
-            self._show_error("请选择输入特征！")
+            self._show_error("请选择输入特征！", "Please select input features (X).")
             return
-        if not self.output_features:
-            self._show_error("请选择输出目标！")
+
+        is_sup = is_supervised(self.current_category)
+        if is_sup and not self.output_features:
+            self._show_error("请选择输出目标(Y)！", "Please select output targets (Y).")
             return
+
+        # 无监督：非数值列预检 (Pitfall 1)
+        if not is_sup:
+            df = self.data_handler.data
+            non_numeric = []
+            for col in self.input_features:
+                if col in df.columns and not np.issubdtype(df[col].dtype, np.number):
+                    non_numeric.append(col)
+            if non_numeric:
+                self._show_error(
+                    f"以下列包含非数值数据，{self.current_category}算法无法处理:\n"
+                    f"{', '.join(non_numeric[:5])}"
+                    f"{'...' if len(non_numeric) > 5 else ''}\n\n"
+                    f"请取消勾选这些列。",
+                    f"The following columns contain non-numeric data, "
+                    f"which the {self.current_category} algorithm cannot process:\n"
+                    f"{', '.join(non_numeric[:5])}"
+                    f"{'...' if len(non_numeric) > 5 else ''}\n\n"
+                    f"Please deselect these columns."
+                )
+                return
+
+        # 主线程收集参数（tkinter 控件读取必须在主线程）
+        params = self._collect_params()
 
         self._training_in_progress = True
         self._lock_ui(True)
 
+        status_text = "⏳ 训练中，参数已锁定..."
+        if not is_sup:
+            status_text = "⏳ 分析中，参数已锁定..."
         self.status_label.configure(
-            text="⏳ 训练中，参数已锁定不可修改...",
-            text_color=COLORS['warning'],
+            text=status_text, text_color=COLORS['warning'],
         )
-        self.cancel_btn.pack(side=tk.RIGHT, padx=(0, 8))
-        self.cancel_btn.configure(state="normal")
+        # 仅在预期耗时较长的操作中显示取消按钮，避免快速任务闪烁
+        data_rows = len(self.data_handler.data) if self.data_handler.data is not None else 0
+        is_heavy = (self.current_algo_key in self.MEMORY_HEAVY_ALGOS
+                    or data_rows > 2000
+                    or is_sup)
+        if is_heavy:
+            self.cancel_btn.pack(side=tk.RIGHT, padx=(0, 8))
+            self.cancel_btn.configure(state="normal")
         self.progress.set(0.1)
-        threading.Thread(target=self._train_thread, daemon=True).start()
+
+        if not is_sup:
+            # 无监督路径：主线程创建 handler，传入线程
+            if self.current_category == 'clustering':
+                self.cluster_handler = ClusterHandler()
+                self._active_handler = self.cluster_handler
+                threading.Thread(target=self._cluster_thread,
+                                 args=(params,), daemon=True).start()
+            else:
+                self.dim_reduction_handler = DimReductionHandler()
+                self._active_handler = self.dim_reduction_handler
+                threading.Thread(target=self._dim_reduction_thread,
+                                 args=(params,), daemon=True).start()
+        else:
+            self._active_handler = self.model_handler
+            threading.Thread(target=self._train_thread,
+                             args=(params,), daemon=True).start()
 
     def _lock_ui(self, lock):
-        """训练时锁定/解锁全部参数控件"""
+        """训练时锁定/解锁全部参数控件（类别感知）"""
         state = "disabled" if lock else "normal"
         fg = "#9CA3AF" if lock else COLORS['primary']
+        is_sup = is_supervised(self.current_category)
 
-        # 训练中提示横幅（显示在算法选择行下方）
+        # 训练中提示横幅（插入到 param_card 之前，避免被 expand=True 挤压）
         if lock:
-            self.lock_notice.pack(fill=tk.X, pady=(0, 8))
+            self.lock_notice.pack(fill=tk.X, pady=(0, 8), before=self.param_card)
         else:
             self.lock_notice.pack_forget()
 
+        # 两级选择器 + 编码方式
+        self.category_menu.configure(state=state)
         self.algo_menu.configure(state=state)
-        self.ts_toggle.configure(state=state)
-        self.test_ratio.configure(state=state)
-        self.shuffle_cb.configure(state=state)
+        self.encode_menu.configure(state=state)
+
+        # 控件按类别锁定
+        if is_sup:
+            self.test_ratio.configure(state=state)
+            self.shuffle_cb.configure(state=state)
+            if self.current_category == 'regression':
+                self.ts_toggle.configure(state=state)
+
+        # 训练按钮文字
+        if lock:
+            btn_text = "训练中..." if is_sup else "分析中..."
+        else:
+            if is_sup:
+                btn_text = "开始训练"
+            else:
+                btn_text = "开始聚类" if self.current_category == 'clustering' else "开始降维"
         self.train_btn.configure(
-            text="训练中..." if lock else "开始训练",
-            state=state,
-            fg_color=fg,
+            text=btn_text, state=state, fg_color=fg,
             hover_color="#005BB7" if not lock else "#9CA3AF",
         )
 
         # 锁定/解锁所有参数控件
         for name, w in self.param_widgets.items():
             try:
-                w.configure(state=state)
+                if isinstance(w, list):
+                    for item in w:
+                        try:
+                            item.configure(state=state)
+                        except Exception:
+                            pass
+                else:
+                    w.configure(state=state)
             except Exception:
                 pass
 
@@ -1002,69 +1463,40 @@ class MLTrainingApp:
             except Exception:
                 pass
 
+    def _update_mem_display(self):
+        """每 3 秒刷新导航栏内存占用显示（psutil 可选依赖）"""
+        try:
+            import psutil
+            proc = psutil.Process()
+            rss_mb = proc.memory_info().rss / 1024 / 1024
+            self.mem_label.configure(text=f"内存: {rss_mb:.0f} MB")
+        except ImportError:
+            self.mem_label.configure(text="")
+            return  # psutil 未安装则静默跳过，不再重试
+        except Exception:
+            self.mem_label.configure(text="")
+        self.root.after(3000, self._update_mem_display)
+
+    def _set_progress_text(self, text):
+        """动态更新进度文本（缓解训练等待焦虑，由后台线程通过 after 调用）"""
+        self.status_label.configure(text=text, text_color=COLORS['primary'])
+
     def _cancel_training(self):
         """取消训练（不立即解锁UI，等待训练线程退出后由 _reset 恢复）"""
-        self.model_handler.cancel_training()
+        if self._active_handler is not None:
+            self._active_handler.cancel_training()
         self.cancel_btn.configure(state="disabled")
         self.status_label.configure(
             text="⏳ 正在取消训练...",
             text_color=COLORS['warning'],
         )
 
-    def _train_thread(self):
+    def _train_thread(self, params):
         try:
-            # 收集参数
-            params = {}
-
-            # 处理全局迭代参数
-            if '_global_iter' in self.param_widgets and '_global_iter_param' in self.param_widgets:
-                iter_value = int(self.param_widgets['_global_iter'].get())
-                iter_param_name = self.param_widgets['_global_iter_param']
-                params[iter_param_name] = iter_value
-
-            # 处理神经网络动态层数配置
-            if '_neuron_entries' in self.param_widgets:
-                neuron_values = []
-                for entry in self.param_widgets['_neuron_entries']:
-                    try:
-                        raw = entry.get().strip()
-                        # 移除空白和非法字符，取第一个有效数字
-                        import re as _re
-                        nums = _re.findall(r'\d+', raw)
-                        val = int(nums[0]) if nums else 64
-                        if val < 1:
-                            val = 64
-                        neuron_values.append(val)
-                    except Exception:
-                        neuron_values.append(64)
-                params['hidden_layers'] = ','.join(str(v) for v in neuron_values)
-
-            algo_cfg = ALGO_CONFIG.get(self.current_algo, {}).get('params', {})
-            for name, w in self.param_widgets.items():
-                if name.startswith('_'):
-                    continue
-
-                val = w.get()
-                param_cfg = algo_cfg.get(name, {})
-                param_type = param_cfg.get('type', '')
-                default_val = param_cfg.get('default')
-
-                if param_type == 'slider':
-                    # 根据默认值类型判断 int 还是 float
-                    if isinstance(default_val, int):
-                        params[name] = int(val)
-                    else:
-                        params[name] = float(val)
-                elif param_type == 'dropdown':
-                    # 尝试解析为数字，失败则保留字符串
-                    params[name] = self._parse_param_value(val)
-                elif param_type == 'entry':
-                    params[name] = val
-                else:
-                    # 未知类型：保持原样，由 model_handler 处理
-                    params[name] = val
-
             self.root.after(0, lambda: self.progress.set(0.3))
+            algo_display = self.current_algo_key.split(':', 1)[-1]
+            self.root.after(0, lambda: self._set_progress_text(
+                f"正在训练 {algo_display}..."))
 
             if self.is_time_series and self.data_handler.data is not None:
                 # ─── 时间序列路径 ───
@@ -1127,7 +1559,7 @@ class MLTrainingApp:
                 self.root.after(0, lambda: self.progress.set(0.5))
 
                 self.model_handler.time_series_config = ts_cfg.to_dict()
-                self.model_handler.create_model(self.current_algo, params)
+                self.model_handler.create_model(self.current_algo_key, params)
                 train_result = self.model_handler.train(X_train, y_train)
 
                 self.root.after(0, lambda: self.progress.set(0.7))
@@ -1153,7 +1585,7 @@ class MLTrainingApp:
                 self.root.after(0, lambda: self.progress.set(0.7))
 
                 self.model_handler.time_series_config = None
-                self.model_handler.create_model(self.current_algo, params)
+                self.model_handler.create_model(self.current_algo_key, params)
                 train_result = self.model_handler.train(X_train, y_train)
                 y_pred = self.model_handler.predict(X_test)
                 self.metrics = self.model_handler.evaluate(y_test, y_pred)
@@ -1174,10 +1606,12 @@ class MLTrainingApp:
         except Exception as e:
             import traceback
             traceback.print_exc()
-            error_msg = str(e)
-            if "ImportError" in error_msg:
-                error_msg = f"依赖缺失: {error_msg}\n请安装相关库"
-            self.root.after(0, lambda: self._show_error(f"训练失败: {error_msg}"))
+            en_msg = str(e)
+            cn_prefix = "依赖缺失" if "ImportError" in en_msg else "训练失败"
+            cn_msg = f"{cn_prefix}: {en_msg}"
+            if "ImportError" in en_msg:
+                cn_msg += "\n请安装相关库: pip install ..."
+            self.root.after(0, lambda: self._show_error(cn_msg, en_msg))
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
 
@@ -1193,16 +1627,17 @@ class MLTrainingApp:
 
         is_clf = self.model_handler.is_classification
         if is_clf:
+            self.r2_card.set_title("F1")
             self.mae_card.set_title("Accuracy")
             self.rmse_card.set_title("--")
-        else:
-            self.mae_card.set_title("MAE")
-            self.rmse_card.set_title("RMSE")
-        self.r2_card.set_value(self.metrics['R2'])
-        if is_clf:
+            self.r2_card.set_value(self.metrics.get('F1', 0))
             self.mae_card.set_value(self.metrics.get('Accuracy', 0))
             self.rmse_card.set_value(0)
         else:
+            self.r2_card.set_title("R²")
+            self.mae_card.set_title("MAE")
+            self.rmse_card.set_title("RMSE")
+            self.r2_card.set_value(self.metrics['R2'])
             self.mae_card.set_value(self.metrics['MAE'])
             self.rmse_card.set_value(self.metrics['RMSE'])
 
@@ -1218,7 +1653,7 @@ class MLTrainingApp:
         else:
             self.ts_cards_frame.pack_forget()
 
-        self._reset()
+        self._reset(keep_ts_cards=has_ts)
 
         # 训练完成后启用推理按钮
         self.inference_btn.configure(
@@ -1229,7 +1664,8 @@ class MLTrainingApp:
         # 显示训练结果
         if is_clf:
             acc = self.metrics.get('Accuracy', 0)
-            result_msg = f"训练完成！\nAccuracy = {acc:.4f}\nR² = {self.metrics['R2']:.4f}"
+            f1 = self.metrics.get('F1', 0)
+            result_msg = f"训练完成！\nAccuracy = {acc:.4f}\nF1-Score = {f1:.4f}"
         else:
             result_msg = f"训练完成！\nR² = {self.metrics['R2']:.4f}"
         if hasattr(self, '_convergence_warning') and self._convergence_warning:
@@ -1237,9 +1673,10 @@ class MLTrainingApp:
         self._show_info(result_msg)
         self._training_in_progress = False
 
-    def _reset(self):
+    def _reset(self, keep_ts_cards=False):
         self._ts_last_window = None
-        self.ts_cards_frame.pack_forget()
+        if not keep_ts_cards:
+            self.ts_cards_frame.pack_forget()
 
         self._lock_ui(False)
 
@@ -1253,16 +1690,274 @@ class MLTrainingApp:
                 text_color=COLORS['hint']
             )
 
+    # ─── 高复杂度算法限制 (Pitfall 2) ───
+    MEMORY_HEAVY_ALGOS = {
+        'clustering:层次聚类': '层次聚类',
+        'clustering:谱聚类': '谱聚类',
+        'dimensionality_reduction:t-SNE': 't-SNE',
+    }
+    MAX_ROWS_HEAVY = 10000
+
+    def _collect_params(self):
+        """从当前 param_widgets 收集参数字典（线程安全，共用）"""
+        params = {}
+
+        if '_global_iter' in self.param_widgets and '_global_iter_param' in self.param_widgets:
+            iter_value = int(self.param_widgets['_global_iter'].get())
+            iter_param_name = self.param_widgets['_global_iter_param']
+            params[iter_param_name] = iter_value
+
+        if '_neuron_entries' in self.param_widgets:
+            neuron_values = []
+            for entry in self.param_widgets['_neuron_entries']:
+                try:
+                    raw = entry.get().strip()
+                    # 先尝试直接整数解析（干净输入通道），失败则正则兜底
+                    if raw.isdigit():
+                        val = int(raw)
+                    else:
+                        import re as _re
+                        nums = _re.findall(r'\d+', raw)
+                        val = int(nums[0]) if nums else 64
+                    if val < 1:
+                        val = 64
+                    neuron_values.append(val)
+                except Exception:
+                    neuron_values.append(64)
+            params['hidden_layers'] = ','.join(str(v) for v in neuron_values)
+
+        algo_cfg = ALGO_CONFIGS.get(self.current_algo_key, {}).get('params', {})
+
+        for name, w in self.param_widgets.items():
+            if name.startswith('_'):
+                continue
+            val = w.get()
+            param_cfg = algo_cfg.get(name, {})
+            param_type = param_cfg.get('type', '')
+
+            if param_type in ('int', 'slider') and isinstance(param_cfg.get('default'), int):
+                try:
+                    params[name] = int(float(val))
+                except Exception:
+                    params[name] = param_cfg.get('default', 0)
+            elif param_type == 'float' or (param_type == 'slider' and isinstance(param_cfg.get('default'), float)):
+                try:
+                    params[name] = float(val)
+                except Exception:
+                    params[name] = param_cfg.get('default', 0.0)
+            elif param_type == 'boolean':
+                if isinstance(val, bool):
+                    params[name] = val
+                elif isinstance(val, str):
+                    params[name] = val.lower() in ('true', 'yes', '1')
+                else:
+                    params[name] = bool(val)
+            elif param_type == 'select':
+                params[name] = self._parse_param_value(val)
+            elif param_type == 'entry':
+                params[name] = val
+            else:
+                params[name] = val
+
+        return params
+
+    def _cluster_thread(self, params):
+        """后台聚类分析线程"""
+        try:
+            X = self.data_handler.data[self.input_features].values.astype(np.float64)
+
+            # Pitfall 2: 数据量守卫
+            if self.current_algo_key in self.MEMORY_HEAVY_ALGOS and len(X) > self.MAX_ROWS_HEAVY:
+                algo_label = self.MEMORY_HEAVY_ALGOS[self.current_algo_key]
+                self.root.after(0, lambda: self._show_error(
+                    f"{algo_label} 算法的复杂度为 O(N²)，当前数据 {len(X)} 行"
+                    f"超出推荐上限 {self.MAX_ROWS_HEAVY} 行。\n\n"
+                    f"建议: 1.数据降采样 2.改用 K均值聚类 / PCA"
+                ))
+                self.root.after(0, self._reset)
+                self.root.after(0, self._clear_training_flag)
+                return
+
+            self.root.after(0, lambda: self.progress.set(0.3))
+            algo_display = self.current_algo_key.split(':', 1)[-1]
+            self.root.after(0, lambda: self._set_progress_text(
+                f"正在执行 {algo_display} 聚类分析..."))
+
+            self.cluster_handler.create_model(self.current_algo_key, params)
+            labels = self.cluster_handler.fit(X)
+
+            self.root.after(0, lambda: self.progress.set(0.7))
+            self.root.after(0, lambda: self._set_progress_text(
+                "正在计算聚类质量指标..."))
+
+            metrics = self.cluster_handler.evaluate(X)
+            self.cluster_metrics = metrics
+
+            self.root.after(0, lambda: self.progress.set(1.0))
+            self.root.after(0, lambda: self._finish_cluster(metrics))
+
+        except TrainingCancelled:
+            self.root.after(0, lambda: self.progress.set(0))
+            self.root.after(0, self._reset)
+            self.root.after(0, self._clear_training_flag)
+        except ValueError as e:
+            self.root.after(0, lambda en=str(e): self._show_error(
+                f"数据格式错误: {en}", en))
+            self.root.after(0, self._reset)
+            self.root.after(0, self._clear_training_flag)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.root.after(0, lambda en=str(e): self._show_error(
+                f"聚类分析失败: {en}", en))
+            self.root.after(0, self._reset)
+            self.root.after(0, self._clear_training_flag)
+
+    def _dim_reduction_thread(self, params):
+        """后台降维分析线程"""
+        try:
+            X = self.data_handler.data[self.input_features].values.astype(np.float64)
+
+            if self.current_algo_key in self.MEMORY_HEAVY_ALGOS and len(X) > self.MAX_ROWS_HEAVY:
+                algo_label = self.MEMORY_HEAVY_ALGOS[self.current_algo_key]
+                self.root.after(0, lambda: self._show_error(
+                    f"{algo_label} 算法的复杂度为 O(N²)，当前数据 {len(X)} 行"
+                    f"超出推荐上限 {self.MAX_ROWS_HEAVY} 行。\n\n"
+                    f"建议: 1.数据降采样 2.改用 PCA"
+                ))
+                self.root.after(0, self._reset)
+                self.root.after(0, self._clear_training_flag)
+                return
+
+            self.root.after(0, lambda: self.progress.set(0.3))
+            algo_display = self.current_algo_key.split(':', 1)[-1]
+            self.root.after(0, lambda: self._set_progress_text(
+                f"正在执行 {algo_display} 降维分析..."))
+
+            self.dim_reduction_handler.create_model(self.current_algo_key, params)
+            embedding = self.dim_reduction_handler.fit_transform(X)
+
+            self.root.after(0, lambda: self.progress.set(0.7))
+
+            variance_info = self.dim_reduction_handler.get_explained_variance()
+
+            self.root.after(0, lambda: self.progress.set(1.0))
+            self.root.after(0, lambda: self._finish_dim_reduction(embedding, variance_info))
+
+        except TrainingCancelled:
+            self.root.after(0, lambda: self.progress.set(0))
+            self.root.after(0, self._reset)
+            self.root.after(0, self._clear_training_flag)
+        except ValueError as e:
+            self.root.after(0, lambda en=str(e): self._show_error(
+                f"数据格式错误: {en}", en))
+            self.root.after(0, self._reset)
+            self.root.after(0, self._clear_training_flag)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.root.after(0, lambda en=str(e): self._show_error(
+                f"降维分析失败: {en}", en))
+            self.root.after(0, self._reset)
+            self.root.after(0, self._clear_training_flag)
+
+    def _finish_cluster(self, metrics):
+        """聚类分析完成（Pitfall 3: 主线程执行）"""
+        self.progress.set(1.0)
+
+        # 显示指标
+        self.cluster_count_card.set_value(metrics['n_clusters'])
+        if metrics.get('silhouette') is not None:
+            self.silhouette_card.set_value(metrics['silhouette'])
+        else:
+            self.silhouette_card.set_value(0)
+        if metrics.get('db_index') is not None:
+            self.db_card.set_value(metrics['db_index'])
+        else:
+            self.db_card.set_value(0)
+
+        algo_name = self.cluster_handler.model_name
+        self.algo_tag.configure(
+            text=f"({algo_name} · 聚类 · {metrics['n_clusters']}簇)",
+            text_color=COLORS['primary']
+        )
+
+        # 直推式算法：禁用推理和保存 (Pitfall 5)
+        if algo_name in ClusterHandler.TRANSUDUCTIVE:
+            self.inference_btn.configure(state="disabled",
+                                         fg_color="#F3F4F6", text_color=COLORS['hint'])
+            msg = (f"聚类分析完成！\n簇数: {metrics['n_clusters']}\n\n"
+                   f"⚠️ {algo_name} 是直推式算法，不支持对新数据推理或保存模型。")
+        else:
+            self.inference_btn.configure(
+                state="normal", fg_color=COLORS['success'],
+                hover_color="#059669", text_color="#FFFFFF"
+            )
+            msg = f"聚类分析完成！\n簇数: {metrics['n_clusters']}"
+
+        if metrics.get('n_clusters', 0) == 0:
+            msg += "\n\n⚠ 未发现有效簇（所有样本被标记为噪声）。请调大 eps 或调小 min_samples。"
+        if metrics.get('silhouette') is not None:
+            msg += f"\n轮廓系数: {metrics['silhouette']:.4f}"
+        if metrics.get('noise_points', 0) > 0:
+            msg += f"\n噪声点: {metrics['noise_points']}"
+
+        self._show_info(msg)
+        self._reset()
+        self._clear_training_flag()
+
+    def _finish_dim_reduction(self, embedding, variance_info):
+        """降维分析完成（Pitfall 3: 主线程执行）"""
+        self.progress.set(1.0)
+
+        n_components = embedding.shape[1]
+        self.components_card.set_value(n_components)
+        if variance_info:
+            self.variance_card.set_value(variance_info['total'])
+        else:
+            self.variance_card.set_value(0)
+
+        algo_name = self.dim_reduction_handler.model_name
+        self.algo_tag.configure(
+            text=f"({algo_name} · 降维 · {n_components}维)",
+            text_color=COLORS['primary']
+        )
+
+        # 直推式算法 (Pitfall 5)
+        if algo_name in ('t-SNE',):
+            self.inference_btn.configure(state="disabled")
+            msg = (f"降维分析完成！\n目标维度: {n_components}\n\n"
+                   f"⚠️ {algo_name} 是直推式算法，不支持对新数据降维或保存模型。")
+        else:
+            self.inference_btn.configure(
+                state="normal", fg_color=COLORS['success'],
+                hover_color="#059669", text_color="#FFFFFF"
+            )
+            msg = f"降维分析完成！\n目标维度: {n_components}"
+        if variance_info:
+            msg += f"\n总解释方差比: {variance_info['total']:.4f}"
+
+        self._show_info(msg)
+        self._reset()
+        self._clear_training_flag()
+
     def _clear_training_flag(self):
         """清除训练进行标志（在 _reset 之后由 after 回调）"""
         self._training_in_progress = False
 
     def _save_model(self):
-        if not self.model_handler.is_trained:
+        handler = self._active_handler
+        if handler is None or not handler.is_trained:
             self._show_error("模型未训练！")
             return
+        # 直推式算法不支持保存
+        if isinstance(handler, (ClusterHandler, DimReductionHandler)):
+            if handler.model_name in ClusterHandler.TRANSUDUCTIVE or handler.model_name in DimReductionHandler.TRANSUDUCTIVE:
+                self._show_error(f"{handler.model_name} 是直推式算法，不支持保存模型。",
+                           f"{handler.model_name} is a transductive algorithm; model saving is not supported.")
+                return
         path = filedialog.asksaveasfilename(title="保存模型", defaultextension=".pkl", filetypes=[("模型", "*.pkl")])
-        if path and self.model_handler.save_model(path, self.input_features, self.output_features):
+        if path and handler.save_model(path, self.input_features, self.output_features):
             self._show_info("模型已保存！")
 
     def _load_model(self):
@@ -1270,6 +1965,7 @@ class MLTrainingApp:
         if not path:
             return
         if self.model_handler.load_model(path):
+            self._active_handler = self.model_handler
             mh = self.model_handler
             type_str = "分类" if mh.is_classification else "回归"
             mo_str = "多输出" if mh.is_multioutput else ""
@@ -1295,11 +1991,29 @@ class MLTrainingApp:
 
     def _show_inference(self):
         """打开模型推理对话框"""
-        if not self.model_handler.is_trained:
+        handler = self._active_handler
+        if handler is None or not handler.is_trained:
             self._show_error("请先训练或加载模型！")
             return
 
-        mh = self.model_handler
+        # 聚类推理走 predict（仅归纳式）
+        if isinstance(handler, ClusterHandler):
+            if not self.input_features:
+                self._show_error("未找到输入特征。请先加载数据并选择特征。")
+                return
+            self._do_cluster_inference(handler)
+            return
+
+        # 降维推理走 transform（仅归纳式）
+        if isinstance(handler, DimReductionHandler):
+            if not self.input_features:
+                self._show_error("未找到输入特征。请先加载数据并选择特征。")
+                return
+            self._do_dim_reduction_inference(handler)
+            return
+
+        # 监督学习推理
+        mh = handler
         input_feats = mh.input_features if mh.input_features else self.input_features
         output_feats = mh.output_features if mh.output_features else self.output_features
 
@@ -1315,13 +2029,13 @@ class MLTrainingApp:
 
         self._do_inference(input_feats, output_feats)
 
-    def _do_inference(self, input_feats, output_feats):
-        """模型推理对话框 — 卡片式输入参数区 + 滚动式逐行预测结果
-        窗口尺寸与右侧算法选择面板一致（约 600px 宽）
-        """
-        mh = self.model_handler
+    def _do_inference(self, input_feats, output_feats, handler=None):
+        """模型推理对话框 — 卡片式输入参数区 + 滚动式逐行预测结果"""
+        mh = handler or self.model_handler
 
-        type_str = "分类" if mh.is_classification else "回归"
+        is_clf = getattr(mh, 'is_classification', False)
+        type_str = "分类" if is_clf else ("聚类" if isinstance(mh, ClusterHandler)
+                  else "降维" if isinstance(mh, DimReductionHandler) else "回归")
 
         popup = ctk.CTkToplevel(self.root)
         popup.title(f"模型推理 - {mh.model_name}")
@@ -1354,15 +2068,27 @@ class MLTrainingApp:
                      font=ctk.CTkFont("Microsoft YaHei", size=11),
                      text_color=COLORS['hint']).pack(anchor=tk.W, pady=(3, 0))
 
-        # 计算训练数据均值作为默认填充值
-        means = {}
+        # 计算智能默认填充值（整数列用众数，连续列用中位数，dropna 防 NaN 空值陷阱）
+        defaults = {}
         if self.data_handler.data is not None:
             for feat in input_feats:
                 if feat in self.data_handler.data.columns:
                     try:
-                        means[feat] = float(self.data_handler.data[feat].mean())
+                        col_data = self.data_handler.data[feat].dropna()
+                        if len(col_data) == 0:
+                            defaults[feat] = None
+                            continue
+                        if np.issubdtype(col_data.dtype, np.integer):
+                            mode_vals = col_data.mode()
+                            defaults[feat] = (float(mode_vals.iloc[0])
+                                              if len(mode_vals) > 0
+                                              else float(col_data.median()))
+                        elif np.issubdtype(col_data.dtype, np.floating):
+                            defaults[feat] = float(col_data.median())
+                        else:
+                            defaults[feat] = float(col_data.mean())
                     except Exception:
-                        means[feat] = None
+                        defaults[feat] = None
 
         # ═══════════════════════════════════════════════
         # 输入参数卡片
@@ -1398,11 +2124,10 @@ class MLTrainingApp:
                 cell = ctk.CTkFrame(row_frame, fg_color="transparent")
                 cell.pack(side=tk.LEFT, padx=6)
 
-                display = feat_name[:20] + ".." if len(feat_name) > 20 else feat_name
-                ctk.CTkLabel(cell, text=display,
+                feat_label = create_truncated_label(cell, feat_name, 20,
                              font=ctk.CTkFont("Microsoft YaHei", size=11, weight="bold"),
                              text_color=COLORS['text'],
-                             anchor="w").pack(anchor=tk.W, pady=(0, 3))
+                             anchor=tk.W, pady=(0, 3))
 
                 entry = ctk.CTkEntry(cell, width=col_width, height=32, corner_radius=6,
                                      fg_color="#FFFFFF", border_color="#D1D5DB",
@@ -1411,8 +2136,14 @@ class MLTrainingApp:
                                      placeholder_text="输入值...")
                 entry.pack()
 
-                if feat_name in means and means[feat_name] is not None:
-                    entry.insert(0, f"{means[feat_name]:.4f}")
+                if feat_name in defaults and defaults[feat_name] is not None:
+                    val = defaults[feat_name]
+                    # 整数特征显示为整数，避免 "0.0000" 等反直觉值
+                    col_data = self.data_handler.data[feat_name]
+                    if np.issubdtype(col_data.dtype, np.integer):
+                        entry.insert(0, str(int(round(val))))
+                    else:
+                        entry.insert(0, f"{val:.4f}")
 
                 entries[feat_name] = entry
                 entry_order.append(entry)
@@ -1538,7 +2269,12 @@ class MLTrainingApp:
                         return
 
                 X_input = np.array([values])
-                preds = mh.predict(X_input)
+
+                # 根据 handler 类型选择推理方式
+                if isinstance(mh, DimReductionHandler):
+                    preds = mh.transform(X_input)
+                else:
+                    preds = mh.predict(X_input)
 
                 # 根据实际预测结果确定输出个数
                 if preds.ndim == 1:
@@ -1546,16 +2282,18 @@ class MLTrainingApp:
                 else:
                     n_actual = preds.shape[1]
 
+                is_clf = getattr(mh, 'is_classification', False)
+                is_cluster = isinstance(mh, ClusterHandler)
+
                 # 重建结果行（匹配实际输出个数）
-                _build_result_rows(n_actual, output_feats,
-                                   is_clf=mh.is_classification)
+                _build_result_rows(n_actual, output_feats, is_clf=is_clf)
 
                 status_label.configure(
                     text="预测完成",
                     text_color=COLORS['success'])
 
-                if mh.is_classification:
-                    proba = mh.predict_proba(X_input)
+                if is_clf:
+                    proba = mh.predict_proba(X_input) if hasattr(mh, 'predict_proba') else None
                     for i, (_, name_lbl, value_lbl) in enumerate(result_rows):
                         cls_val = int(preds[0]) if preds.ndim == 1 else int(preds[0][i])
                         value_lbl.configure(
@@ -1565,6 +2303,16 @@ class MLTrainingApp:
                     if proba_lbl is not None and proba is not None and proba.shape[0] == 1:
                         proba_lbl.configure(
                             text=f"置信度: {float(np.max(proba)):.4f}")
+                    elif proba_lbl is not None and proba is None:
+                        proba_lbl.configure(
+                            text="置信度: 不可用 (该模型不支持概率估计)")
+                elif is_cluster:
+                    for i, (_, name_lbl, value_lbl) in enumerate(result_rows):
+                        lbl_val = int(preds[0]) if preds.ndim == 1 else int(preds[0][i])
+                        label_text = f"簇 {lbl_val}" if lbl_val >= 0 else f"噪声点 ({lbl_val})"
+                        value_lbl.configure(
+                            text=label_text,
+                            text_color=COLORS['primary'])
                 else:
                     for i, (_, name_lbl, value_lbl) in enumerate(result_rows):
                         val = (float(preds[0]) if preds.ndim == 1
@@ -1580,6 +2328,14 @@ class MLTrainingApp:
                 result_card.update_idletasks()
 
         predict_btn.configure(command=on_predict)
+
+    def _do_cluster_inference(self, handler):
+        """聚类推理：对新数据预测簇标签"""
+        self._do_inference(self.input_features, [], handler=handler)
+
+    def _do_dim_reduction_inference(self, handler):
+        """降维推理：对新数据执行降维变换"""
+        self._do_inference(self.input_features, [], handler=handler)
 
     def _do_ts_inference(self, mh, ts_cfg):
         """时间序列推理对话框 — Matrix 表格布局 + 固定底部水平结果卡片"""
@@ -1603,14 +2359,15 @@ class MLTrainingApp:
                     auto_window.shape[0] >= lag_window and
                     auto_window.shape[1] == n_in)
 
-        # ── Window sizing ──
-        col_w = 130  # per feature column
+        # ── Window sizing (Pitfall fix: 允许宽窗口+水平滚动) ──
+        col_w = 130   # per feature column
         label_w = 80  # time-label column
         table_w = label_w + n_in * col_w + 40
-        win_w = max(520, min(700, table_w + 50))
+        screen_w = self.root.winfo_screenwidth()
+        win_w = max(520, min(table_w + 50, int(screen_w * 0.85)))
         self._center_popup(popup := ctk.CTkToplevel(self.root), win_w, 520)
         popup.title(f"时序预测 - {mh.model_name}")
-        popup.resizable(False, False)
+        popup.resizable(True, True)  # 允许resize以应对超宽表格
         popup.transient(self.root)
         popup.grab_set()
 
@@ -1631,14 +2388,31 @@ class MLTrainingApp:
                      font=ctk.CTkFont("Microsoft YaHei", size=11),
                      text_color=COLORS['hint']).pack(anchor=tk.W, pady=(3, 0))
 
-        # ── Matrix table (scrollable) ──
+        # ── Matrix table with horizontal+vertical scroll (Canvas wrapper) ──
         scroll_h = min(260, lag_window * 40 + 36)
-        table_scroll = ctk.CTkScrollableFrame(
-            popup, fg_color="#F8F9FA", corner_radius=10, height=scroll_h)
-        table_scroll.pack(fill=tk.BOTH, expand=True, padx=24, pady=(8, 0))
+        table_outer = ctk.CTkFrame(popup, fg_color="transparent")
+        table_outer.pack(fill=tk.BOTH, expand=True, padx=24, pady=(8, 0))
+
+        # Canvas + 水平滚动条 + 垂直滚动条
+        canvas = tk.Canvas(table_outer, bg="#F8F9FA", highlightthickness=0, height=scroll_h)
+        h_scroll = tk.Scrollbar(table_outer, orient=tk.HORIZONTAL, command=canvas.xview)
+        v_scroll = tk.Scrollbar(table_outer, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(xscrollcommand=h_scroll.set, yscrollcommand=v_scroll.set)
+
+        canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        h_scroll.pack(side=tk.BOTTOM, fill=tk.X)
+
+        # 表格内容 frame (放在 Canvas 内)
+        table_inner = ctk.CTkFrame(canvas, fg_color="#F8F9FA", corner_radius=10)
+        canvas_window = canvas.create_window((0, 0), window=table_inner, anchor=tk.NW)
+        # 绑定配置更新滚动区域
+        def _configure_table(event):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.itemconfig(canvas_window, width=event.width)
+        canvas.bind('<Configure>', _configure_table)
 
         # Header row
-        header = ctk.CTkFrame(table_scroll, fg_color="transparent")
+        header = ctk.CTkFrame(table_inner, fg_color="transparent")
         header.pack(fill=tk.X, pady=(4, 6), padx=8)
 
         ctk.CTkLabel(header, text="时间步", width=label_w, anchor="w",
@@ -1646,16 +2420,18 @@ class MLTrainingApp:
                      text_color=COLORS['title']).pack(side=tk.LEFT, padx=(4, 0))
 
         for fi, feat_name in enumerate(orig_input_feats):
-            display = feat_name[:14] + ".." if len(feat_name) > 14 else feat_name
-            ctk.CTkLabel(header, text=display, width=col_w, anchor="w",
-                         font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
-                         text_color=COLORS['title']).pack(side=tk.LEFT, padx=(8, 0))
+            create_truncated_label(header, feat_name, 14,
+                                   font=ctk.CTkFont("Microsoft YaHei", size=12, weight="bold"),
+                                   text_color=COLORS['title'],
+                                   label_width=col_w, anchor="w",
+                                   side=tk.LEFT, padx=(8, 0))
 
-        # Data rows
+        # Data rows (zebra-striping: 奇数行微灰底色，防止密集数字看串行)
         entries = {}
         for t in range(lag_window):
-            row_frame = ctk.CTkFrame(table_scroll, fg_color="transparent")
-            row_frame.pack(fill=tk.X, pady=3, padx=8)
+            row_bg = "#F3F4F6" if t % 2 == 1 else "transparent"
+            row_frame = ctk.CTkFrame(table_inner, fg_color=row_bg)
+            row_frame.pack(fill=tk.X, pady=1, padx=8)
 
             time_label = "t (最新)" if t == 0 else f"t - {t}"
             time_color = COLORS['primary'] if t == 0 else COLORS['text']
@@ -1839,29 +2615,35 @@ class MLTrainingApp:
         popup.geometry(f"{width}x{height}+{popup_x}+{popup_y}")
 
     def _show_info(self, msg):
-        """显示信息弹窗（居中显示，保留标题栏）"""
+        """显示信息弹窗（居中显示，保留标题栏，支持自动换行）"""
         popup = ctk.CTkToplevel(self.root)
         popup.title("提示")
         popup.resizable(False, False)
 
-        # 根据消息长度动态计算宽度和高度
-        lines = msg.split('\n')
-        max_line_len = max(len(line) for line in lines) if lines else 0
-        line_count = len(lines)
-
-        # 宽度：每字符约12像素，最小280，最大450
-        width = min(450, max(280, max_line_len * 12 + 40))
-        # 高度：最小130，每行增加30像素
-        height = max(130, 90 + line_count * 30)
-
-        # 居中显示
         popup.transient(self.root)
         popup.grab_set()
+
+        # 固定宽度，文本自动换行
+        width = 600
+        wrap_width = width - 50  # 左右各留 25px 边距
+        font = ctk.CTkFont("Microsoft YaHei", size=13)
+
+        # 估算换行后的总行数（中文字符约 14px 宽）
+        lines = msg.split('\n')
+        total_wrapped_lines = 0
+        for line in lines:
+            if len(line) == 0:
+                total_wrapped_lines += 1
+            else:
+                total_wrapped_lines += max(1, -(-len(line) * 14 // wrap_width))
+
+        height = max(150, 100 + total_wrapped_lines * 28)
+
         self._center_popup(popup, width, height)
 
-        ctk.CTkLabel(popup, text=msg,
-                    font=ctk.CTkFont("Microsoft YaHei", size=13),
-                    text_color=COLORS['text']).pack(pady=25, expand=True)
+        ctk.CTkLabel(popup, text=msg, font=font, text_color=COLORS['text'],
+                     wraplength=wrap_width, justify="left"
+                     ).pack(pady=25, padx=25, expand=True)
 
         ctk.CTkButton(popup, text="确定", width=120, height=36,
                       fg_color=COLORS['primary'], hover_color="#005BB7",
@@ -1869,32 +2651,79 @@ class MLTrainingApp:
                       corner_radius=8,
                       command=popup.destroy).pack(pady=15)
 
-    def _show_error(self, msg):
-        """显示错误弹窗（居中显示，保留标题栏）"""
+    # ─── 错误信息双语映射 ───
+    ERROR_I18N = {
+        "请先上传数据！":
+            "Please upload a dataset first.",
+        "请选择输入特征！":
+            "Please select input features (X).",
+        "请选择输出目标(Y)！":
+            "Please select output targets (Y).",
+        "模型未训练！":
+            "The model has not been trained yet.",
+        "请先训练或加载模型！":
+            "Please train or load a model first.",
+        "未找到输入特征。请先加载数据并选择特征。":
+            "Input features not found. Please load data and select features.",
+        "未找到输入特征名。请确保模型保存时包含了特征信息，或先加载数据并选择特征。":
+            "Feature names not found. Ensure the model was saved with feature info, or load data and select features first.",
+        "数据格式错误":
+            "Data format error",
+        "训练失败":
+            "Training failed",
+        "聚类分析失败":
+            "Clustering failed",
+        "降维分析失败":
+            "Dimensionality reduction failed",
+        "重新编码失败":
+            "Re-encoding failed",
+        "加载失败":
+            "Loading failed",
+        "模型未训练":
+            "Model not trained",
+    }
+
+    @staticmethod
+    def _bilingual(cn_msg, en_msg=None):
+        """生成中英双语错误信息"""
+        en = en_msg or MLTrainingApp.ERROR_I18N.get(cn_msg, "")
+        if en:
+            return f"[EN] {en}\n\n[中文] {cn_msg}"
+        return cn_msg
+
+    def _show_error(self, msg, en_msg=None):
+        """显示错误弹窗（中英双语，居中显示，支持自动换行）"""
         popup = ctk.CTkToplevel(self.root)
-        popup.title("错误")
+        popup.title("Error / 错误")
         popup.resizable(False, False)
 
-        # 根据消息长度动态计算宽度和高度
-        lines = msg.split('\n')
-        max_line_len = max(len(line) for line in lines) if lines else 0
-        line_count = len(lines)
-
-        # 宽度：每字符约12像素，最小280，最大450
-        width = min(450, max(280, max_line_len * 12 + 40))
-        # 高度：最小130，每行增加30像素
-        height = max(130, 90 + line_count * 30)
-
-        # 居中显示
         popup.transient(self.root)
         popup.grab_set()
+
+        bilingual = self._bilingual(msg, en_msg)
+
+        width = 620
+        wrap_width = width - 50
+        font = ctk.CTkFont("Microsoft YaHei", size=13)
+
+        lines = bilingual.split('\n')
+        total_wrapped_lines = 0
+        for line in lines:
+            if len(line) == 0:
+                total_wrapped_lines += 1
+            else:
+                total_wrapped_lines += max(1, -(-len(line) * 14 // wrap_width))
+
+        height = max(160, 110 + total_wrapped_lines * 28)
+
         self._center_popup(popup, width, height)
 
-        ctk.CTkLabel(popup, text=msg,
-                    font=ctk.CTkFont("Microsoft YaHei", size=13),
-                    text_color="#EF4444").pack(pady=25, expand=True)
+        # [EN] 行用灰色，[中文] 行用红色
+        ctk.CTkLabel(popup, text=bilingual, font=font, text_color=COLORS['text'],
+                     wraplength=wrap_width, justify="left"
+                     ).pack(pady=(25, 5), padx=25, expand=True)
 
-        ctk.CTkButton(popup, text="确定", width=120, height=36,
+        ctk.CTkButton(popup, text="确定 / OK", width=120, height=36,
                       fg_color="#F3F4F6", hover_color="#E5E7EB",
                       text_color=COLORS['text'],
                       font=ctk.CTkFont("Microsoft YaHei", size=13),
