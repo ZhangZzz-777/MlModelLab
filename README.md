@@ -1,53 +1,57 @@
-# ML Model Lab - 机器学习训练平台
+# ML Model Lab
 
-现代风格机器学习训练软件，基于CustomTkinter构建。
+机器学习训练平台，基于 CustomTkinter 构建的现代风格 GUI 应用。覆盖 4 种任务类型，28 个算法。
 
-## 功能特性
+## 功能
 
-- **数据上传**: CSV、Excel单文件
-- **特征选择**: 多选输入特征(X)和输出目标(Y)，选中高亮反馈
-- **KNN训练**: 可配置邻居数、权重方式
-- **性能看板**: R²、MAE、RMSE卡片化显示
-- **结果图表**: 预测vs真实值散点图，支持多输出
-- **模型保存**: .pkl格式
+- **数据管理**: CSV/Excel 上传，自动编码检测，缺失值处理，Label/OneHot 编码切换
+- **特征选择**: 双列 X/Y 复选框，选中高亮+变色反馈，无监督模式自适应隐藏 Y 列
+- **分类** (9 算法): SVM / 决策树 / 随机森林 / KNN / 神经网络 / XGBoost / LightGBM / GBDT / AdaBoost
+- **回归** (11 算法): SVR / 决策树 / 随机森林 / KNN / MLP / 深度MLP / XGBoost / LightGBM / GBDT / AdaBoost / 贝叶斯岭回归
+- **聚类** (5 算法): K均值 / 层次聚类 / DBSCAN / 高斯混合模型 / 谱聚类
+- **降维** (3 算法): PCA / t-SNE / UMAP
+- **时间序列预测**: 滞后特征生成，递归多步预测，MAPE/SMAPE 评估
+- **模型持久化**: .pkl 保存/加载，含完整元数据
+- **性能看板**: 动态指标卡片，按类别自适应切换
 
-## 使用方法
-
-### 安装依赖
+## 安装
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 运行程序
+## 运行
 
 ```bash
-py -3 main.py
+python main.py
 ```
 
-### 打包exe
+## 打包
 
 ```bash
-pyinstaller build.spec
+pyinstaller build.spec --clean
+# 输出: dist/MLModelLab/
 ```
 
-输出: `dist/MLTrainingDemo/`
+## 测试
 
-## 界面设计
+```bash
+python test_params.py       # 参数管道验证
+python test_discovery.py    # 算法目录发现验证
+python test_e2e_full.py     # 28 算法全链路验证
+```
 
-- **左侧**: 数据概览(5行预览) + 特征选择池(双列X/Y复选框)
-- **右侧**: 算法选择 + 参数配置 + 性能看板 + 结果图表
-- **风格**: 现代简约，圆角卡片，科技蓝强调色
-
-## 文件结构
+## 项目结构
 
 ```
-demo/
-├── main.py           # 入口
-├── app.py            # GUI(CustomTkinter)
-├── data_handler.py   # 数据处理
-├── model_handler.py  # KNN模型
-├── requirements.txt  # 依赖
-├── build.spec        # 打包配置
-└── README.md
+├── main.py              # 入口
+├── app.py               # GUI 核心 (CustomTkinter)
+├── data_handler.py      # 数据处理
+├── model_handler.py     # 模型处理器 (3 个 Handler 类)
+├── time_series.py       # 时间序列模块
+├── algorithms/          # 算法配置 (4 子目录, 28 算法)
+├── build.spec           # PyInstaller 打包配置
+└── logs/                # 日志
 ```
+
+详细文档见 `功能概述.md` 及各算子执行流程文档。
