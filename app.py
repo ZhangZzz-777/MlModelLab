@@ -1090,10 +1090,11 @@ class MLTrainingApp:
             self.test_ratio.pack(side=tk.LEFT, padx=8)
             self.shuffle_cb.pack(side=tk.LEFT, padx=8)
             self.train_btn.configure(text="开始训练")
-            # 表头 Y 列显示
-            self.header_y_label.pack(side=tk.LEFT)
+            # 表头 X → Y 顺序显示
+            self.header_y_label.pack_forget()
             self.header_x_label.pack_forget()
             self.header_x_label.pack(side=tk.LEFT, padx=(0, 8))
+            self.header_y_label.pack(side=tk.LEFT)
         else:
             self.test_ratio.pack_forget()
             self.shuffle_cb.pack_forget()

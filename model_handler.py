@@ -19,7 +19,7 @@ from sklearn.ensemble import (
     GradientBoostingRegressor, GradientBoostingClassifier,
     AdaBoostRegressor, AdaBoostClassifier
 )
-from sklearn.multioutput import MultiOutputRegressor
+from sklearn.multioutput import MultiOutputRegressor, MultiOutputClassifier
 from sklearn.neural_network import MLPRegressor, MLPClassifier
 from sklearn.linear_model import BayesianRidge
 from sklearn.compose import ColumnTransformer
@@ -355,9 +355,12 @@ class ModelHandler:
         self._cancel_training = False
         self.is_multioutput = y_train.ndim > 1 and y_train.shape[1] > 1
 
-        # 多输出自动包装
+        # 多输出自动包装（回归用 Regressor，分类用 Classifier）
         if self.is_multioutput and self.model_name not in self.MULTIOUTPUT_SUPPORTED_NAMES:
-            if not self.is_classification:
+            if self.is_classification:
+                self.model = MultiOutputClassifier(self.model)
+                logger.info("[多输出] %s → MultiOutputClassifier", self.model_name)
+            else:
                 self.model = MultiOutputRegressor(self.model)
                 logger.info("[多输出] %s → MultiOutputRegressor", self.model_name)
 
