@@ -1029,7 +1029,7 @@ class MLTrainingApp:
         if old_method == new_method:
             return
         self.data_handler.encode_method = new_method
-        if self.data_handler.data is not None:
+        if self.data_handler.data is not None and self.file_path is not None:
             # 重新加载数据以应用新的编码策略
             try:
                 self.data_handler.load_file(self.file_path)

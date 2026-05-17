@@ -34,6 +34,8 @@ class DataHandler:
 
     def load_file(self, file_path: str) -> pd.DataFrame:
         """加载单个CSV或Excel文件"""
+        if not file_path:
+            raise ValueError("文件路径为空，请先上传数据")
         ext = file_path.lower().split('.')[-1]
 
         if ext == 'csv':
