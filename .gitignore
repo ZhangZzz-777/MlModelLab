@@ -29,6 +29,10 @@ Thumbs.db
 # Claude Code (local settings only)
 .claude/
 
+# Test artifacts
+stdout.txt
+stderr.txt
+
 # Environment
 .env
 .env.local
