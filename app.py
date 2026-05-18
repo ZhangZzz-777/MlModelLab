@@ -1030,11 +1030,14 @@ class MLTrainingApp:
             return
         self.data_handler.encode_method = new_method
         if self.data_handler.data is not None and self.file_path is not None:
-            # 重新加载数据以应用新的编码策略
+            # 保存完整状态，失败时完整回滚（防止 numeric_cols 等被部分覆盖）
+            saved_data = self.data_handler.data.copy() if self.data_handler.data is not None else None
+            saved_numeric = list(self.data_handler.numeric_cols)
+            saved_categorical = list(self.data_handler.categorical_cols)
+            saved_encoders = dict(self.data_handler.encoders)
             try:
                 self.data_handler.load_file(self.file_path)
                 self._update_features()
-                # 更新时间序列日期列下拉框
                 if self.ts_date_dropdown is not None:
                     date_cols = self.data_handler.get_potential_date_columns()
                     if date_cols:
@@ -1045,8 +1048,13 @@ class MLTrainingApp:
                     f"{'每类别展开为独立0/1列，适合线性模型/神经网络。' if new_method == 'onehot' else '每类别映射为整数，适合树模型。'}"
                 )
             except Exception as e:
+                # 完整回滚所有状态
+                self.data_handler.data = saved_data
+                self.data_handler.numeric_cols = saved_numeric
+                self.data_handler.categorical_cols = saved_categorical
+                self.data_handler.encoders = saved_encoders
+                self.data_handler.encode_method = old_method
                 self._show_error(f"重新编码失败: {e}", str(e))
-                self.data_handler.encode_method = old_method  # 回滚
 
     def _switch_task_mode(self, category_key):
         """UI 状态机：控件显隐 + 幽灵变量重置 (P7/P8 坑点防护)"""
@@ -1202,19 +1210,28 @@ class MLTrainingApp:
         if not file_path:
             return
 
+        # 保存当前状态，失败时完整回滚
+        saved_data = self.data_handler.data.copy() if self.data_handler.data is not None else None
+        saved_numeric = list(self.data_handler.numeric_cols)
+        saved_categorical = list(self.data_handler.categorical_cols)
+        saved_encoders = dict(self.data_handler.encoders)
         try:
             self.data_handler.load_file(file_path)
+            self.file_path = file_path
             shape = self.data_handler.get_data_shape()
             self.status_label.configure(text=f"{os.path.basename(file_path)} | {shape[0]}行 {shape[1]}列")
             self._update_features()
 
-            # 更新时间序列日期列下拉框（仅在TS模式开启时控件存在）
             if self.ts_date_dropdown is not None and self.data_handler.data is not None:
                 date_cols = self.data_handler.get_potential_date_columns()
                 if date_cols:
                     self.ts_date_dropdown.configure(values=date_cols)
                     self.ts_date_dropdown.set(date_cols[0])
         except Exception as e:
+            self.data_handler.data = saved_data
+            self.data_handler.numeric_cols = saved_numeric
+            self.data_handler.categorical_cols = saved_categorical
+            self.data_handler.encoders = saved_encoders
             self._show_error(f"加载失败: {e}", str(e))
 
     def _preview_data(self):
