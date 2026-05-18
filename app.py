@@ -1079,17 +1079,15 @@ class MLTrainingApp:
             nn_count = sum(1 for r in self.feature_rows.values() if not r.is_numeric)
             base = f"已选择: {len(self.input_features)}个特征 | 无监督模式无需选择Y列"
             if nn_count > 0:
-                base += f" | ⚠ {nn_count}个非数值列已禁用(需开启OneHot编码)"
+                base += f" | ⚠ {nn_count}个非数值列已禁用"
+            if self.data_handler.encode_method == 'label':
+                base += " | ⚠ 建议切换为OneHot编码(避免Label伪距离)"
             self.output_status.configure(text=base)
 
         if category_key != 'regression':
             # 非回归：强制关闭时序
             self.ts_toggle_var.set(False)
             self.is_time_series = False
-
-        # 聚类/降维：Label 编码会制造伪距离（北京=0,上海=1 → 距离=1），自动切换 OneHot
-        if not is_sup and self.data_handler.encode_method == 'label':
-            self._on_encode_change('OneHot')
 
         # ═══════════════════════════════════════════
         # 控件显隐控制
