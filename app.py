@@ -1054,7 +1054,7 @@ class MLTrainingApp:
                 self.data_handler.categorical_cols = saved_categorical
                 self.data_handler.encoders = saved_encoders
                 self.data_handler.encode_method = old_method
-                self._show_error(f"重新编码失败: {e}", str(e))
+                self._show_error(str(e))
 
     def _switch_task_mode(self, category_key):
         """UI 状态机：控件显隐 + 幽灵变量重置 (P7/P8 坑点防护)"""
@@ -1230,12 +1230,12 @@ class MLTrainingApp:
             self.data_handler.numeric_cols = saved_numeric
             self.data_handler.categorical_cols = saved_categorical
             self.data_handler.encoders = saved_encoders
-            self._show_error(f"加载失败: {e}", str(e))
+            self._show_error(str(e))
 
     def _preview_data(self):
         """弹出窗口预览数据 - 使用Treeview表格支持双向滚动和列宽调整"""
         if self.data_handler.data is None:
-            self._show_error("请先上传数据！")
+            self._show_error("Please upload a dataset first.")
             return
 
         # 创建预览窗口
@@ -1366,15 +1366,15 @@ class MLTrainingApp:
         if self._training_in_progress:
             return
         if self.data_handler.data is None:
-            self._show_error("请先上传数据！", "Please upload a dataset first.")
+            self._show_error("Please upload a dataset first.")
             return
         if not self.input_features:
-            self._show_error("请选择输入特征！", "Please select input features (X).")
+            self._show_error("Please select input features (X).")
             return
 
         is_sup = is_supervised(self.current_category)
         if is_sup and not self.output_features:
-            self._show_error("请选择输出目标(Y)！", "Please select output targets (Y).")
+            self._show_error("Please select output targets (Y).")
             return
 
         # 无监督：非数值列预检 (Pitfall 1)
@@ -1386,12 +1386,8 @@ class MLTrainingApp:
                     non_numeric.append(col)
             if non_numeric:
                 self._show_error(
-                    f"以下列包含非数值数据，{self.current_category}算法无法处理:\n"
-                    f"{', '.join(non_numeric[:5])}"
-                    f"{'...' if len(non_numeric) > 5 else ''}\n\n"
-                    f"请取消勾选这些列。",
-                    f"The following columns contain non-numeric data, "
-                    f"which the {self.current_category} algorithm cannot process:\n"
+                    f"The following columns contain non-numeric data "
+                    f"and cannot be processed by {self.current_category}:\n"
                     f"{', '.join(non_numeric[:5])}"
                     f"{'...' if len(non_numeric) > 5 else ''}\n\n"
                     f"Please deselect these columns."
@@ -1536,7 +1532,7 @@ class MLTrainingApp:
             self.root.after(0, lambda: self.progress.set(0.3))
             algo_display = self.current_algo_key.split(':', 1)[-1]
             self.root.after(0, lambda: self._set_progress_text(
-                f"正在训练 {algo_display}..."))
+                f"Training {algo_display}..."))
 
             if self.is_time_series and self.data_handler.data is not None:
                 # ─── 时间序列路径 ───
@@ -1644,16 +1640,13 @@ class MLTrainingApp:
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
         except ImportError as e:
-            pkg = str(e).split()[-1] if str(e).split() else "?"
-            self.root.after(0, lambda en=str(e): self._show_error(
-                f"依赖缺失，请安装: pip install {pkg}", en))
+            self.root.after(0, lambda en=str(e): self._show_error(en))
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
         except Exception as e:
             import traceback
             traceback.print_exc()
-            self.root.after(0, lambda en=str(e): self._show_error(
-                f"训练失败: {en}", en))
+            self.root.after(0, lambda en=str(e): self._show_error(en))
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
 
@@ -1812,9 +1805,10 @@ class MLTrainingApp:
             if self.current_algo_key in self.MEMORY_HEAVY_ALGOS and len(X) > self.MAX_ROWS_HEAVY:
                 algo_label = self.MEMORY_HEAVY_ALGOS[self.current_algo_key]
                 self.root.after(0, lambda: self._show_error(
-                    f"{algo_label} 算法的复杂度为 O(N²)，当前数据 {len(X)} 行"
-                    f"超出推荐上限 {self.MAX_ROWS_HEAVY} 行。\n\n"
-                    f"建议: 1.数据降采样 2.改用 K均值聚类 / PCA"
+                    f"{algo_label} has O(N²) complexity. "
+                    f"Current data has {len(X)} rows, exceeding the limit of "
+                    f"{self.MAX_ROWS_HEAVY} rows.\n\n"
+                    f"Suggestions: 1. Downsample data  2. Use K-Means or PCA instead"
                 ))
                 self.root.after(0, self._reset)
                 self.root.after(0, self._clear_training_flag)
@@ -1823,14 +1817,14 @@ class MLTrainingApp:
             self.root.after(0, lambda: self.progress.set(0.3))
             algo_display = self.current_algo_key.split(':', 1)[-1]
             self.root.after(0, lambda: self._set_progress_text(
-                f"正在执行 {algo_display} 聚类分析..."))
+                f"Running {algo_display}..."))
 
             self.cluster_handler.create_model(self.current_algo_key, params)
             labels = self.cluster_handler.fit(X)
 
             self.root.after(0, lambda: self.progress.set(0.7))
             self.root.after(0, lambda: self._set_progress_text(
-                "正在计算聚类质量指标..."))
+                "Computing clustering metrics..."))
 
             metrics = self.cluster_handler.evaluate(X)
             self.cluster_metrics = metrics
@@ -1843,15 +1837,13 @@ class MLTrainingApp:
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
         except ValueError as e:
-            self.root.after(0, lambda en=str(e): self._show_error(
-                f"数据格式错误: {en}", en))
+            self.root.after(0, lambda en=str(e): self._show_error(en))
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
         except Exception as e:
             import traceback
             traceback.print_exc()
-            self.root.after(0, lambda en=str(e): self._show_error(
-                f"聚类分析失败: {en}", en))
+            self.root.after(0, lambda en=str(e): self._show_error(en))
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
 
@@ -1863,9 +1855,10 @@ class MLTrainingApp:
             if self.current_algo_key in self.MEMORY_HEAVY_ALGOS and len(X) > self.MAX_ROWS_HEAVY:
                 algo_label = self.MEMORY_HEAVY_ALGOS[self.current_algo_key]
                 self.root.after(0, lambda: self._show_error(
-                    f"{algo_label} 算法的复杂度为 O(N²)，当前数据 {len(X)} 行"
-                    f"超出推荐上限 {self.MAX_ROWS_HEAVY} 行。\n\n"
-                    f"建议: 1.数据降采样 2.改用 PCA"
+                    f"{algo_label} has O(N²) complexity. "
+                    f"Current data has {len(X)} rows, exceeding the limit of "
+                    f"{self.MAX_ROWS_HEAVY} rows.\n\n"
+                    f"Suggestions: 1. Downsample data  2. Use PCA instead"
                 ))
                 self.root.after(0, self._reset)
                 self.root.after(0, self._clear_training_flag)
@@ -1891,15 +1884,13 @@ class MLTrainingApp:
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
         except ValueError as e:
-            self.root.after(0, lambda en=str(e): self._show_error(
-                f"数据格式错误: {en}", en))
+            self.root.after(0, lambda en=str(e): self._show_error(en))
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
         except Exception as e:
             import traceback
             traceback.print_exc()
-            self.root.after(0, lambda en=str(e): self._show_error(
-                f"降维分析失败: {en}", en))
+            self.root.after(0, lambda en=str(e): self._show_error(en))
             self.root.after(0, self._reset)
             self.root.after(0, self._clear_training_flag)
 
@@ -1990,13 +1981,12 @@ class MLTrainingApp:
     def _save_model(self):
         handler = self._active_handler
         if handler is None or not handler.is_trained:
-            self._show_error("模型未训练！")
+            self._show_error("Model not trained.")
             return
         # 直推式算法不支持保存
         if isinstance(handler, (ClusterHandler, DimReductionHandler)):
             if handler.model_name in ClusterHandler.TRANSUDUCTIVE or handler.model_name in DimReductionHandler.TRANSUDUCTIVE:
-                self._show_error(f"{handler.model_name} 是直推式算法，不支持保存模型。",
-                           f"{handler.model_name} is a transductive algorithm; model saving is not supported.")
+                self._show_error(f"{handler.model_name} is a transductive algorithm; model saving is not supported.")
                 return
         path = filedialog.asksaveasfilename(title="保存模型", defaultextension=".pkl", filetypes=[("模型", "*.pkl")])
         if path and handler.save_model(path, self.input_features, self.output_features):
@@ -2035,13 +2025,13 @@ class MLTrainingApp:
         """打开模型推理对话框"""
         handler = self._active_handler
         if handler is None or not handler.is_trained:
-            self._show_error("请先训练或加载模型！")
+            self._show_error("Please train or load a model first.")
             return
 
         # 聚类推理走 predict（仅归纳式）
         if isinstance(handler, ClusterHandler):
             if not self.input_features:
-                self._show_error("未找到输入特征。请先加载数据并选择特征。")
+                self._show_error("Input features not found. Please load data and select features.")
                 return
             self._do_cluster_inference(handler)
             return
@@ -2049,7 +2039,7 @@ class MLTrainingApp:
         # 降维推理走 transform（仅归纳式）
         if isinstance(handler, DimReductionHandler):
             if not self.input_features:
-                self._show_error("未找到输入特征。请先加载数据并选择特征。")
+                self._show_error("Input features not found. Please load data and select features.")
                 return
             self._do_dim_reduction_inference(handler)
             return
@@ -2060,7 +2050,7 @@ class MLTrainingApp:
         output_feats = mh.output_features if mh.output_features else self.output_features
 
         if not input_feats:
-            self._show_error("未找到输入特征名。请确保模型保存时包含了特征信息，或先加载数据并选择特征。")
+            self._show_error("Feature names not found.")
             return
 
         # 时间序列推理分支
@@ -2693,62 +2683,20 @@ class MLTrainingApp:
                       corner_radius=8,
                       command=popup.destroy).pack(pady=15)
 
-    # ─── 错误信息双语映射 ───
-    ERROR_I18N = {
-        "请先上传数据！":
-            "Please upload a dataset first.",
-        "请选择输入特征！":
-            "Please select input features (X).",
-        "请选择输出目标(Y)！":
-            "Please select output targets (Y).",
-        "模型未训练！":
-            "The model has not been trained yet.",
-        "请先训练或加载模型！":
-            "Please train or load a model first.",
-        "未找到输入特征。请先加载数据并选择特征。":
-            "Input features not found. Please load data and select features.",
-        "未找到输入特征名。请确保模型保存时包含了特征信息，或先加载数据并选择特征。":
-            "Feature names not found. Ensure the model was saved with feature info, or load data and select features first.",
-        "数据格式错误":
-            "Data format error",
-        "训练失败":
-            "Training failed",
-        "聚类分析失败":
-            "Clustering failed",
-        "降维分析失败":
-            "Dimensionality reduction failed",
-        "重新编码失败":
-            "Re-encoding failed",
-        "加载失败":
-            "Loading failed",
-        "模型未训练":
-            "Model not trained",
-    }
-
-    @staticmethod
-    def _bilingual(cn_msg, en_msg=None):
-        """生成中英双语错误信息"""
-        en = en_msg or MLTrainingApp.ERROR_I18N.get(cn_msg, "")
-        if en:
-            return f"[EN] {en}\n\n[中文] {cn_msg}"
-        return cn_msg
-
-    def _show_error(self, msg, en_msg=None):
-        """显示错误弹窗（中英双语，居中显示，支持自动换行）"""
+    def _show_error(self, msg):
+        """显示错误弹窗（英文，居中显示，支持自动换行）"""
         popup = ctk.CTkToplevel(self.root)
-        popup.title("Error / 错误")
+        popup.title("Error")
         popup.resizable(False, False)
 
         popup.transient(self.root)
         popup.grab_set()
 
-        bilingual = self._bilingual(msg, en_msg)
-
-        width = 620
+        width = 600
         wrap_width = width - 50
         font = ctk.CTkFont("Microsoft YaHei", size=13)
 
-        lines = bilingual.split('\n')
+        lines = msg.split('\n')
         total_wrapped_lines = 0
         for line in lines:
             if len(line) == 0:
@@ -2756,18 +2704,17 @@ class MLTrainingApp:
             else:
                 total_wrapped_lines += max(1, -(-len(line) * 14 // wrap_width))
 
-        height = max(160, 110 + total_wrapped_lines * 28)
+        height = max(150, 100 + total_wrapped_lines * 28)
 
         self._center_popup(popup, width, height)
 
-        # [EN] 行用灰色，[中文] 行用红色
-        ctk.CTkLabel(popup, text=bilingual, font=font, text_color=COLORS['text'],
+        ctk.CTkLabel(popup, text=msg, font=font, text_color=COLORS['text'],
                      wraplength=wrap_width, justify="left"
-                     ).pack(pady=(25, 5), padx=25, expand=True)
+                     ).pack(pady=25, padx=25, expand=True)
 
-        ctk.CTkButton(popup, text="确定 / OK", width=120, height=36,
-                      fg_color="#F3F4F6", hover_color="#E5E7EB",
-                      text_color=COLORS['text'],
+        ctk.CTkButton(popup, text="OK", width=120, height=36,
+                      fg_color=COLORS['primary'], hover_color="#005BB7",
+                      text_color="#FFFFFF",
                       font=ctk.CTkFont("Microsoft YaHei", size=13),
                       corner_radius=8,
                       command=popup.destroy).pack(pady=15)
