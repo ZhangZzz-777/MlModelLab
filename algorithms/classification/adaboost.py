@@ -10,7 +10,7 @@ ALGO_CONFIG = {
     "params": {
         "learning_rate": {
             "type": "float",
-            "default": 0.1,
+            "default": 0.01,
             "min": 0.01,
             "max": 1.0,
             "step": 0.01,
