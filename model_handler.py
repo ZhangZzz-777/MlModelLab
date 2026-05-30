@@ -42,6 +42,75 @@ class TrainingCancelled(Exception):
     pass
 
 
+def _translate_sklearn_error(e: Exception) -> str:
+    """将常见 sklearn 异常消息翻译为中文"""
+    msg = str(e)
+    # 标签类型错误
+    if "Unknown label type:" in msg:
+        if "continuous-multioutput" in msg:
+            return (
+                "标签类型错误：检测到连续多输出目标变量。\n"
+                "分类算法需要离散类别标签，但您选择的目标列包含连续数值。\n\n"
+                "建议：\n"
+                "1. 检查输出列选择是否正确\n"
+                "2. 若目标确为连续值，请改用回归算法\n"
+                "3. 若需分类，请确保目标列是离散类别（如 0/1/2）"
+            )
+        elif "continuous" in msg:
+            return (
+                "标签类型错误：检测到连续值目标变量。\n"
+                "分类算法需要离散类别标签，但您选择的目标列包含连续数值。\n\n"
+                "建议：\n"
+                "1. 检查输出列选择是否正确\n"
+                "2. 若目标确为连续值，请改用回归算法\n"
+                "3. 若需分类，请确保目标列是离散类别"
+            )
+        return (
+            "标签类型错误：无法识别的目标变量类型。\n"
+            "分类算法需要离散类别标签。\n\n"
+            "建议：检查输出列是否为类别数据，或改用回归算法。"
+        )
+    # 样本数不匹配
+    if "Inconsistent number of samples" in msg:
+        return (
+            "数据维度不匹配：输入特征与输出目标的样本数不一致。\n"
+            "请检查数据是否包含缺失行，或重新选择特征列与目标列。"
+        )
+    # NaN/Inf 错误
+    if "Input X contains NaN" in msg or "Input X contains infinity" in msg:
+        return (
+            "数据包含无效值（NaN 或无穷大）。\n"
+            "请检查数据中是否有空值或异常值，程序已尝试自动填充，"
+            "但某些列可能填充后仍有问题。"
+        )
+    if "Input y contains NaN" in msg:
+        return (
+            "目标变量包含空值（NaN）。\n"
+            "请检查输出列中是否有缺失数据，删除或填充后再试。"
+        )
+    # 其他错误：保留原始消息（技术信息在前，便于定位）
+    return f"训练失败：{msg}"
+
+
+def _safe_fit(model, X, y=None):
+    """安全调用 model.fit()，将 sklearn 异常翻译为中文"""
+    try:
+        if y is not None:
+            return model.fit(X, y)
+        else:
+            return model.fit(X)
+    except ValueError as e:
+        raise ValueError(_translate_sklearn_error(e)) from e
+
+
+def _safe_fit_transform(model, X):
+    """安全调用 model.fit_transform()，将 sklearn 异常翻译为中文"""
+    try:
+        return model.fit_transform(X)
+    except ValueError as e:
+        raise ValueError(_translate_sklearn_error(e)) from e
+
+
 # 尝试导入可选依赖
 try:
     import xgboost as xgb
@@ -263,12 +332,12 @@ class ModelHandler:
 
         if 'XGBoost' in name:
             if not HAS_XGBOOST:
-                raise ImportError("XGBoost is not installed. Please run: pip install xgboost")
+                raise ImportError("XGBoost 未安装。请运行：pip install xgboost")
             return xgb.XGBRegressor(**params)
 
         elif 'LightGBM' in name:
             if not HAS_LIGHTGBM:
-                raise ImportError("LightGBM is not installed. Please run: pip install lightgbm")
+                raise ImportError("LightGBM 未安装。请运行：pip install lightgbm")
             return lgb.LGBMRegressor(**params)
 
         elif 'GBDT' in name:
@@ -311,12 +380,12 @@ class ModelHandler:
 
         if 'XGBoost' in name:
             if not HAS_XGBOOST:
-                raise ImportError("XGBoost is not installed. Please run: pip install xgboost")
+                raise ImportError("XGBoost 未安装。请运行：pip install xgboost")
             return xgb.XGBClassifier(**params)
 
         elif 'LightGBM' in name:
             if not HAS_LIGHTGBM:
-                raise ImportError("LightGBM is not installed. Please run: pip install lightgbm")
+                raise ImportError("LightGBM 未安装。请运行：pip install lightgbm")
             return lgb.LGBMClassifier(**params)
 
         elif 'GBDT' in name:
@@ -386,7 +455,7 @@ class ModelHandler:
         convergence_warning = None
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            self.model.fit(X_scaled, y_train)
+            _safe_fit(self.model, X_scaled, y_train)
             for warning in w:
                 if 'ConvergenceWarning' in str(warning.category):
                     convergence_warning = str(warning.message)
@@ -625,7 +694,7 @@ class ClusterHandler:
         if hasattr(self.model, "fit_predict"):
             self.labels_ = self.model.fit_predict(X_scaled)
         else:
-            self.model.fit(X_scaled)
+            _safe_fit(self.model, X_scaled)
             self.labels_ = (self.model.predict(X_scaled)
                             if hasattr(self.model, "predict")
                             else self.model.labels_)
@@ -788,7 +857,7 @@ class DimReductionHandler:
         elif 'UMAP' in name:
             if not HAS_UMAP:
                 raise ImportError(
-                    "UMAP is not installed. Please run: pip install umap-learn"
+                                        "UMAP 未安装。请运行：pip install umap-learn"
                 )
             self.model = _umap.UMAP(**full_params)
         else:
@@ -824,7 +893,7 @@ class DimReductionHandler:
         if self._cancel_training:
             raise TrainingCancelled()
 
-        self.embedding_ = self.model.fit_transform(X_scaled)
+        self.embedding_ = _safe_fit_transform(self.model, X_scaled)
         self.is_trained = True
         return self.embedding_
 

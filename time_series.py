@@ -150,7 +150,7 @@ def generate_lag_features(
         df_work[date_col] = parsed
         df_work = df_work[~bad_dates].copy()
         if len(df_work) == 0:
-            raise ValueError(f"After date parsing, no valid rows remain in column '{date_col}'")
+            raise ValueError(f"日期解析后，列 '{date_col}' 中无有效数据行")
 
         # Resample to regular frequency if requested
         if freq and date_col and not date_is_numeric:
@@ -186,9 +186,9 @@ def generate_lag_features(
     min_required = lag_window + forecast_horizon
     if len(df_work) < min_required:
         raise ValueError(
-            f"Not enough data: need at least {min_required} rows "
-            f"(lag_window={lag_window} + forecast_horizon={forecast_horizon}), "
-            f"but only {len(df_work)} rows available."
+            f"数据量不足：至少需要 {min_required} 行 "
+            f"（lag_window={lag_window} + forecast_horizon={forecast_horizon}），"
+            f"但仅有 {len(df_work)} 行。"
         )
 
     # Build lag features
@@ -217,7 +217,7 @@ def generate_lag_features(
     end_idx = len(df_work) - forecast_horizon
     if start_idx >= end_idx:
         raise ValueError(
-            f"No valid rows after lag transformation. "
+            f"滞后变换后无有效数据行。"
             f"lag_window={lag_window}, forecast_horizon={forecast_horizon}, "
             f"rows={len(df_work)}"
         )
@@ -273,9 +273,9 @@ def recursive_predict(
         n_out = last_known_window.shape[1]  # fallback
     if n_in != n_out:
         raise ValueError(
-            f"recursive_predict requires input features ({n_in}) == "
-            f"output features ({n_out}) for window sliding. "
-            f"Use direct single-step prediction instead."
+            f"自回归预测要求输入特征数（{n_in}）等于 "
+            f"输出特征数（{n_out}）以进行窗口滑动。"
+            f"请使用直接单步预测。"
         )
 
     for _step in range(forecast_horizon):

@@ -65,9 +65,9 @@ def _load_algorithms():
                             GLOBAL_ITER_MAPPING[algo_key] = None
 
                 except AssertionError as e:
-                    print(f"[Warning] Task type mismatch: {e}")
+                    print(f"[警告] 任务类型不匹配: {e}")
                 except Exception as e:
-                    print(f"[Warning] Failed to load algorithm config from {module_name}: {e}")
+                    print(f"[警告] 无法从 {module_name} 加载算法配置: {e}")
 
 
 # 执行扫描
