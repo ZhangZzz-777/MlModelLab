@@ -121,6 +121,9 @@ hiddenimports = [
     'xgboost', 'xgboost.sklearn',
     'lightgbm', 'lightgbm.sklearn',
 
+    # UMAP
+    'umap',
+
     # 算法模块（新版子目录结构）
     'algorithms', 'algorithms.base',
     'algorithms.classification',
