@@ -2238,9 +2238,14 @@ class MLTrainingApp:
         proba_label_ref = [None]
 
         def _clear_result_rows():
-            for row in result_rows:
-                row.destroy()
+            for row_frame, _, _ in result_rows:
+                row_frame.destroy()
             result_rows.clear()
+            # 清理旧的置信度行
+            proba_lbl = proba_label_ref[0]
+            if proba_lbl is not None:
+                proba_lbl.master.destroy()
+                proba_label_ref[0] = None
             result_placeholder.pack_forget()
 
         def _build_result_rows(n_outputs, out_names, is_clf):
