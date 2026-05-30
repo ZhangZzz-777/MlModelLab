@@ -2144,17 +2144,17 @@ class MLTrainingApp:
         for i in range(0, n_feats, 2):
             row_frame = ctk.CTkFrame(input_scroll, fg_color="transparent")
             row_frame.pack(fill=tk.X, pady=3)
+            row_frame.grid_columnconfigure(0, weight=1, uniform="infer_col")
+            row_frame.grid_columnconfigure(1, weight=1, uniform="infer_col")
 
             for j in range(2):
                 idx = i + j
                 if idx >= n_feats:
-                    spacer = ctk.CTkFrame(row_frame, fg_color="transparent")
-                    spacer.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
                     break
 
                 feat_name = input_feats[idx]
                 cell = ctk.CTkFrame(row_frame, fg_color="transparent")
-                cell.pack(side=tk.LEFT, padx=6)
+                cell.grid(row=0, column=j, padx=6, sticky="ew")
 
                 feat_label = create_truncated_label(cell, feat_name, 20,
                              font=ctk.CTkFont("Microsoft YaHei", size=11, weight="bold"),
