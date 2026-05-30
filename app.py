@@ -1597,6 +1597,9 @@ class MLTrainingApp:
                 self.model_handler.time_series_config = ts_cfg.to_dict()
                 self.model_handler.create_model(self.current_algo_key, params)
                 train_result = self.model_handler.train(X_train, y_train)
+                # 同步当前特征选择到 handler，覆盖加载旧模型遗留的特征信息
+                self.model_handler.input_features = list(self.input_features)
+                self.model_handler.output_features = list(self.output_features)
 
                 self.root.after(0, lambda: self.progress.set(0.7))
 
@@ -1623,6 +1626,9 @@ class MLTrainingApp:
                 self.model_handler.time_series_config = None
                 self.model_handler.create_model(self.current_algo_key, params)
                 train_result = self.model_handler.train(X_train, y_train)
+                # 同步当前特征选择到 handler，覆盖加载旧模型遗留的特征信息
+                self.model_handler.input_features = list(self.input_features)
+                self.model_handler.output_features = list(self.output_features)
                 y_pred = self.model_handler.predict(X_test)
                 self.metrics = self.model_handler.evaluate(y_test, y_pred)
 
@@ -2076,13 +2082,15 @@ class MLTrainingApp:
         popup.grab_set()
 
         n_feats = len(input_feats)
+        n_out = max(len(output_feats), 1)
         win_w = 600
-        # 输入卡滚动区：最多 4 行（8 个特征），超出滚动
-        input_scroll_h = min(220, ((n_feats + 1) // 2) * 52 + 6)
-        # 结果卡滚动区高度：增大以便查看多个输出
-        result_scroll_h = 180
-        win_h = 70 + (92 + input_scroll_h + 10) + (52 + result_scroll_h + 16) + 30
-        self._center_popup(popup, win_w, max(win_h, 420))
+        # 输入区高度 = ceil(特征数/2)行 x 52px + 边距，下限58px
+        input_scroll_h = max(58, min(220, ((n_feats + 1) // 2) * 52 + 6))
+        # 结果区高度 = 1输出180px(原始值)，多输出递增封顶220px
+        result_scroll_h = max(180, min(220, n_out * 50 + 130))
+        # 窗口总高 +50px 缓冲防止标题栏裁剪
+        win_h = 70 + (92 + input_scroll_h + 10) + (52 + result_scroll_h + 16) + 80
+        self._center_popup(popup, win_w, max(win_h, 520))
 
         # ── Title ──
         title_frame = ctk.CTkFrame(popup, fg_color="transparent")

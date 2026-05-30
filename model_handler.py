@@ -220,6 +220,8 @@ class ModelHandler:
         self.is_classification = (task_type == "classification")
         self.needs_scaling = config.get("needs_scaling", False)
         self._cancel_training = False
+        self.is_trained = False
+        self.is_multioutput = False
 
         # 组装完整参数字典: fixed_params + 从 params[].default 提取的默认值 → 用户覆盖
         full_params = self._build_model_params(config, params)
@@ -623,6 +625,7 @@ class ClusterHandler:
 
         self.model_name = config.get("name", algo_key)
         self._cancel_training = False
+        self.is_trained = False
 
         # 组装参数: fixed_params + 用户params
         full_params = config.get("fixed_params", {}).copy()
@@ -843,6 +846,7 @@ class DimReductionHandler:
 
         self.model_name = config.get("name", algo_key)
         self._cancel_training = False
+        self.is_trained = False
 
         full_params = config.get("fixed_params", {}).copy()
         if params:
